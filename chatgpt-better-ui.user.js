@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT Enter Fix - Regular and Work
 // @namespace    local.chatgpt.enter-fix
-// @version      1.1.19
-// @description  Enter adds a newline; Ctrl+Enter sends. Includes Work usage gauges and clearer chat links.
+// @version      1.1.20
+// @description  Sidebar Work usage gauges and clearer chat links. Uses ChatGPT's native keyboard settings.
 // @match        https://chatgpt.com/*
 // @run-at       document-start
 // @grant        none
@@ -10,88 +10,6 @@
 // @downloadURL  https://raw.githubusercontent.com/GoldRobot/chagpt_better_ui/master/chatgpt-better-ui.user.js
 // @license      MIT
 // ==/UserScript==
-
-(() => {
-    'use strict';
-    if (location.hostname !== 'chatgpt.com') {return;}
-    if (window.__tmChatGPTEnterFix) {return;}
-    window.__tmChatGPTEnterFix = true;
-
-    const selector = [
-        '#prompt-textarea[contenteditable="true"]',
-        '[data-testid="prompt-textarea"][contenteditable="true"]',
-        'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"][role="textbox"]',
-        'form[data-thread-find-composer] [data-composer-markdown][contenteditable="true"][role="textbox"]'
-    ].join(',');
-    let replaying = false;
-
-    function getEditor(event) {
-        if (!(event.target instanceof Element) || event.target.closest('[contenteditable="false"]')) {return null;}
-        return event.target.closest(selector);
-    }
-
-    function visible(node) {
-        if (node.closest('[hidden], [inert], [aria-hidden="true"]') || !node.getClientRects().length) {return false;}
-        const visibility = window.getComputedStyle(node).visibility;
-        return visibility !== 'hidden' && visibility !== 'collapse';
-    }
-
-    function send(editor) {
-        const scope = editor.closest('form, [data-chatgpt-composer], [data-thread-find-composer], [data-testid="composer"]');
-        if (!scope) {return;}
-        // Query each priority separately; a comma-separated query uses DOM order.
-        for (const buttonSelector of [
-            'button[data-testid="send-button"]',
-            'button[aria-label="Send message"]',
-            'button[aria-label="Send"]',
-            'button[type="submit"]'
-        ]) {
-            const button = Array.from(scope.querySelectorAll(buttonSelector)).find(visible);
-            if (!button) {continue;}
-            // A disabled Send button must not fall through to another submit action.
-            if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') {button.click();}
-            return;
-        }
-    }
-
-    function stop(event) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-    }
-
-    window.addEventListener('keydown', event => {
-        if (replaying || event.isComposing || event.keyCode === 229 || event.key !== 'Enter') {return;}
-        const editor = getEditor(event);
-        if (!editor) {return;}
-        if (event.altKey || (event.shiftKey && !event.ctrlKey && !event.metaKey)) {return;}
-        stop(event);
-        if (event.ctrlKey || event.metaKey) {
-            if (!event.repeat) {send(editor);}
-            return;
-        }
-
-        replaying = true;
-        try {
-            for (const type of ['keydown', 'keyup']) {
-                editor.dispatchEvent(new KeyboardEvent(type, {
-                    key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
-                    shiftKey: true, bubbles: true, cancelable: true
-                }));
-            }
-        } finally {
-            replaying = false;
-        }
-    }, { capture: true, passive: false });
-
-    function blockOtherEnter(event) {
-        if (replaying || event.isComposing || event.keyCode === 229 || event.key !== 'Enter' || !getEditor(event)) {return;}
-        if (event.altKey || (event.shiftKey && !event.ctrlKey && !event.metaKey)) {return;}
-        stop(event);
-    }
-
-    window.addEventListener('keypress', blockOtherEnter, { capture: true, passive: false });
-    window.addEventListener('keyup', blockOtherEnter, { capture: true, passive: false });
-})();
 
 // Work usage gauges. Endpoint and response shape verified from the supplied HAR.
 // Session headers are reused in memory, only for same-origin usage requests.

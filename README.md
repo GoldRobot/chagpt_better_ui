@@ -2,12 +2,13 @@
 
 A standalone Tampermonkey userscript for ChatGPT, including Work mode.
 
-Current version: **1.1.19**.
+Current version: **1.1.20**.
+
+Keyboard behavior is controlled by ChatGPT's own Enter-key setting. The script
+no longer remaps Enter or sending shortcuts.
 
 ## Features
 
-- **Enter** inserts a newline; **Ctrl+Enter** or **Cmd+Enter** sends.
-- **Shift+Enter** keeps its normal newline behavior. Keyboard handling is restricted to known chat composers; Ctrl/Cmd+Enter selects the local visible Send control and ignores held-key repeats.
 - Links in assistant and user messages have a permanent underline and a soft background derived from their current text color, with stronger hover and keyboard-focus effects. For Work links with colored inline mentions, the highlight is applied to the inner text element so it uses the visible accent color instead of the anchor's neutral color.
 - Citation links receive the same treatment while preserving their chip layout. Styles apply automatically to newly rendered messages and chat switches. File references rendered as ordinary message links are included; specialized file widgets are not yet verified.
 - Compact session and weekly allowance gauges replace the native Usage circle at the bottom of the sidebar. Nothing is inserted above the chat composer.
@@ -28,7 +29,11 @@ Current version: **1.1.19**.
 2. Open [`chatgpt-better-ui.user.js`](./chatgpt-better-ui.user.js) and copy the complete file contents.
 3. In Tampermonkey, choose **Create a new script**.
 4. Replace the template with the copied code and save.
-5. Disable other Enter-key extensions or older copies of this script, then reload ChatGPT.
+5. Disable older copies of this script, then reload ChatGPT.
+
+Use ChatGPT's own setting to choose whether Enter sends or inserts a newline.
+After updating from 1.1.19 or earlier, reload open ChatGPT tabs to remove the old
+keyboard handlers.
 
 No build process, npm installation, or unsigned Firefox add-on settings are needed.
 Tampermonkey retains the script across browser restarts.
@@ -43,6 +48,9 @@ Install or reinstall once from the [direct Raw install/update link](https://raw.
 so Tampermonkey records the current source and metadata. The script uses the same
 stable `raw.githubusercontent.com/OWNER/REPOSITORY/BRANCH/FILE.user.js` URL for
 both update checks and downloads, without a GitHub-domain redirect.
+
+The legacy `@name` and `@namespace` are retained for existing Tampermonkey
+installations and updates; the script no longer changes keyboard behavior.
 
 The repository is public; no GitHub login or access token is required.
 Future releases must increase `@version`. Enable update checks and automatic
@@ -101,7 +109,7 @@ The regression suite executes the complete userscript against synthetic pages,
 mock responses, and a deterministic clock. It covers response ordering, account
 changes, Plus/Pro limits, invalid data, background/offline behavior, retries,
 sidebar replacement/visibility, expanded/collapsed layouts, native menu handling,
-chat switching, unnecessary DOM work, keyboard targeting, and
+chat switching, unnecessary DOM work, keyboard event passthrough, and
 link selector coverage. It makes no real ChatGPT API requests and contains no
 captured account data. jsdom does not provide browser layout: visibility is
 modeled in the harness, so native editor behavior and appearance need the manual
@@ -113,8 +121,9 @@ Tampermonkey copy may require confirming an overwrite.
 
 ### Firefox smoke check
 
-1. In regular chat and Work, verify Enter inserts a newline, Ctrl/Cmd+Enter sends,
-   and Shift+Enter and IME composition retain their normal behavior.
+1. In regular chat and Work, verify Enter follows the selected ChatGPT setting.
+   Check both newline and send settings, and confirm shortcuts and IME composition
+   keep the site's native behavior.
 2. Expand and collapse the sidebar; confirm the gauges replace the Usage circle
    and clicking them opens the native usage popup. Switch between chats and the
    file viewer; confirm no gauges appear above the composer.
@@ -123,9 +132,10 @@ Tampermonkey copy may require confirming an overwrite.
 5. Check ordinary links, user-message links, and citations in light/dark themes,
    including hover and keyboard focus. Specialized file widgets remain unverified.
 
-The keyboard behavior was originally inspired by
+Versions through 1.1.19 included keyboard handling originally inspired by
 [namulab/enter-newline-for-ai](https://github.com/namulab/enter-newline-for-ai),
-whose Firefox release declares the MIT License. The Work integration and gauges
+whose Firefox release declares the MIT License. That handler was removed in
+1.1.20 in favor of ChatGPT's native setting. The Work integration and gauges
 were adapted for this project. See [LICENSE](./LICENSE).
 
 
