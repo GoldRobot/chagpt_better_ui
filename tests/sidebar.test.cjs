@@ -4,6 +4,71 @@ const { setup, sidebar, usageButton, workForm, pro, plus } = require('./helpers.
 const host = h => h.document.getElementById('tm-work-usage-gauges');
 const trigger = (h, compact = false) => h.document.getElementById(compact ? 'usage-rail' : 'usage-expanded');
 
+for (const resize of ['viewport', 'element']) {
+    test(`${resize} resize moves gauges when sidebar visibility changes without a DOM mutation`, async t => {
+        const h = setup(t, { html: sidebar().replace('display:none', '') });
+        const full = trigger(h), rail = trigger(h, true);
+        let compact = false;
+        // Model media/container-query layout; attributes and styles do not change.
+        full.getClientRects = () => compact ? [] : [{}];
+        rail.getClientRects = () => compact ? [{}] : [];
+        await h.tick(100); await h.respond(0, pro());
+        assert.equal(host(h).parentElement, full);
+        compact = true;
+        if (resize === 'viewport') {
+            h.window.dispatchEvent(new h.window.Event('resize'));
+            await h.tick(100);
+        } else {await h.elementResize(full, rail);}
+        assert.equal(host(h).parentElement, rail);
+        assert.equal(host(h).hasAttribute('data-compact'), true);
+        assert.equal(h.requests.length, 1);
+        await h.tick(60000);
+        assert.equal(h.requests.length, 2, 'polling continues in the visible rail');
+        h.document.getElementById('app-shell-sidebar').remove(); await h.tick(100);
+        assert.equal(h.resizeTargetCount(), 0, 'detached controls are no longer observed');
+    });
+}
+
+test('native descriptions and titles stay synchronized and restore the latest app values', async t => {
+    const h = setup(t); const button = trigger(h);
+    button.title = 'Original title';
+    await h.tick(100); await h.respond(0, pro(1));
+    assert.match(button.getAttribute('aria-description'), /99% remaining/);
+    button.title = 'Updated native title';
+    button.setAttribute('aria-description', 'Updated native description');
+    await h.tick(100);
+    assert.match(button.title, /99% remaining/);
+    assert.match(button.getAttribute('aria-description'), /99% remaining/);
+    h.pageFetch(); await h.respond(1, pro(30));
+    assert.match(button.getAttribute('aria-description'), /70% remaining/);
+    h.pageFetch(); await h.respond(2, { rate_limit: { primary_window: null, secondary_window: null } });
+    assert.equal(button.title, 'Updated native title');
+    assert.equal(button.getAttribute('aria-description'), 'Updated native description');
+    button.removeAttribute('title'); button.removeAttribute('aria-description');
+    h.pageFetch(); await h.respond(3, pro(40));
+    assert.match(button.getAttribute('aria-description'), /60% remaining/);
+    h.document.querySelector('[data-sidebar-navigation-root]').style.display = 'none'; await h.tick(100);
+    assert.equal(button.hasAttribute('title'), false);
+    assert.equal(button.hasAttribute('aria-description'), false);
+});
+
+test('native attribute changes immediately before removal are not overwritten on release', async t => {
+    const h = setup(t); await h.tick(100); await h.respond(0, pro());
+    const button = trigger(h);
+    button.title = 'Latest title'; button.setAttribute('aria-description', 'Latest description');
+    h.document.querySelector('[data-sidebar-navigation-root]').style.display = 'none'; await h.tick(100);
+    assert.equal(button.title, 'Latest title');
+    assert.equal(button.getAttribute('aria-description'), 'Latest description');
+});
+
+test('a sidebar that acquires its identity after insertion is discovered', async t => {
+    const h = setup(t, { html: sidebar().replace('app-shell-sidebar', 'pending-sidebar') });
+    await h.tick(100); assert.equal(h.requests.length, 0);
+    h.document.getElementById('pending-sidebar').id = 'app-shell-sidebar';
+    await h.tick(100); await h.respond(0, pro());
+    assert.equal(host(h).parentElement, trigger(h));
+});
+
 test('gauges replace the native visual without replacing the button or its menu handler', async t => {
     const h = setup(t);
     const button = trigger(h);
@@ -17,7 +82,7 @@ test('gauges replace the native visual without replacing the button or its menu 
     assert.equal(button.querySelector('[data-native-icon]'), icon);
     assert.equal(button.getAttribute('aria-label'), 'Usage');
     assert.equal(button.getAttribute('aria-haspopup'), 'menu');
-    assert.equal(button.getAttribute('aria-description'), 'Weekly usage: 80% left');
+    assert.match(button.getAttribute('aria-description'), /Weekly: 99% remaining/);
     assert.equal(host(h).shadowRoot.querySelector('a,button'), null, 'no nested interactive controls');
     h.gauge('week').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true, composed: true }));
     assert.equal(opens, 1); assert.equal(button.getAttribute('aria-expanded'), 'true');

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Enter Fix - Regular and Work
 // @namespace    local.chatgpt.enter-fix
-// @version      1.1.20
+// @version      1.1.21
 // @description  Sidebar Work usage gauges and clearer chat links. Uses ChatGPT's native keyboard settings.
 // @match        https://chatgpt.com/*
 // @run-at       document-start
@@ -28,6 +28,7 @@
         'x-openai-rate-limit-join-workspace', 'x-openai-codex-pricing-chooser'
     ];
     const sessionHeaders = new Headers();
+    let scopeVersion = 0;
     let account = '';
     let generation = 0;
     let usage = null;
@@ -43,7 +44,9 @@
     let scheduleId = null;
     let activeTrigger = null;
     const triggers = new Set();
-    const originalTitles = new WeakMap();
+    const managedAttributes = ['title', 'aria-description'];
+    const originalAttributes = new WeakMap();
+    const triggerResizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(scheduleMount) : null;
     const replacementAttribute = 'data-tm-work-usage';
     const pollInterval = 60000;
     const requestTimeout = 15000;
@@ -52,10 +55,12 @@
     function normalizeWindow(value, receivedAt) {
         if (!value || typeof value.used_percent !== 'number' || !Number.isFinite(value.used_percent)
             || value.used_percent < 0 || value.used_percent > 100) {return null;}
-        const resetAt = typeof value.reset_at === 'number' && Number.isFinite(value.reset_at)
-            ? value.reset_at * 1000
-            : typeof value.reset_after_seconds === 'number' && Number.isFinite(value.reset_after_seconds)
-                ? receivedAt + Math.max(0, value.reset_after_seconds) * 1000 : null;
+        const absoluteReset = typeof value.reset_at === 'number' ? value.reset_at * 1000 : NaN;
+        const relativeReset = typeof value.reset_after_seconds === 'number'
+            ? receivedAt + Math.max(0, value.reset_after_seconds) * 1000 : NaN;
+        // Check the converted values too: finite seconds can overflow in milliseconds.
+        const resetAt = [absoluteReset, relativeReset].find(timestamp =>
+            Number.isFinite(timestamp) && timestamp >= 0 && timestamp <= 8640000000000000) ?? null;
         return {
             remaining: Math.max(0, Math.min(100, 100 - value.used_percent)),
             resetAt,
@@ -95,8 +100,28 @@
         return { windows, issues: Array.from(issues) };
     }
 
-    function requestContext() {
-        return { id: ++requestSerial, generation, account, deadline: Date.now() + requestTimeout };
+    function rememberHeaders(headers, replace = false) {
+        let changed = false;
+        for (const name of copiedHeaders) {
+            const value = headers.get(name);
+            if (value && value !== sessionHeaders.get(name)) {
+                sessionHeaders.set(name, value);
+                changed = true;
+            } else if (!value && replace && sessionHeaders.has(name)) {
+                sessionHeaders.delete(name);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    function requestContext(headers) {
+        return {
+            id: ++requestSerial, generation, scopeVersion,
+            account: headers.get('chatgpt-account-id') || '', headers: new Headers(headers),
+            cachedHeaders: new Headers(sessionHeaders),
+            deadline: Date.now() + requestTimeout
+        };
     }
 
     function isCurrent(context) {
@@ -126,13 +151,36 @@
     function receive(data, context) {
         if (!isCurrent(context)) {return;}
         const responseAccount = typeof data.account_id === 'string' ? data.account_id : '';
-        if (account && responseAccount && responseAccount !== account) {
+        if (responseAccount && ((context.account && responseAccount !== context.account)
+            || (account && responseAccount !== account && context.scopeVersion !== scopeVersion))) {
             failed(context, 'Waiting for current account usage');
             return;
         }
         if (!data.rate_limit || typeof data.rate_limit !== 'object' || Array.isArray(data.rate_limit)) {
             failed(context, 'Usage format unavailable');
             return;
+        }
+        if (account && responseAccount && responseAccount !== account) {
+            // An unscoped request follows the signed-in/default account. Its fresh
+            // response may establish a new account without an account request header.
+            account = responseAccount;
+            usage = null;
+            failureCount = 0;
+            const currentHeaders = new Headers(context.headers);
+            for (const name of copiedHeaders) {
+                const current = sessionHeaders.get(name);
+                // Preserve only individual headers changed while this response
+                // was pending; discard old credentials absent from its request.
+                if (current !== context.cachedHeaders.get(name)) {
+                    if (current) {currentHeaders.set(name, current);}
+                    else {currentHeaders.delete(name);}
+                }
+            }
+            currentHeaders.delete('chatgpt-account-id');
+            rememberHeaders(currentHeaders, true);
+            if (activeRequest?.context.account && activeRequest.context.account !== account) {
+                activeRequest.controller.abort();
+            }
         }
         const receivedAt = Date.now();
         const { windows, issues } = normalizeLimits(data.rate_limit, receivedAt);
@@ -158,6 +206,7 @@
         if (url.origin !== location.origin || !url.pathname.startsWith('/backend-api/')) {return null;}
         const headers = new Headers(init?.headers ?? (typeof input === 'object' ? input.headers : undefined));
         const incomingAccount = headers.get('chatgpt-account-id');
+        if (incomingAccount) {scopeVersion++;}
         let changed = false;
         if (incomingAccount && incomingAccount !== account) {
             generation++;
@@ -167,26 +216,20 @@
             failureCount = 0;
             failureStatus = 0;
             nextPollAt = 0;
-            for (const name of copiedHeaders) {sessionHeaders.delete(name);}
+            rememberHeaders(headers, true);
             observedRequests.clear();
             activeRequest?.controller.abort();
             notice = 'Connecting…';
             changed = true;
             render();
         }
-        for (const name of copiedHeaders) {
-            const value = headers.get(name);
-            if (value && value !== sessionHeaders.get(name)) {
-                sessionHeaders.set(name, value);
-                changed = true;
-            }
-        }
+        changed = rememberHeaders(headers) || changed;
         if (changed && (failureStatus === 401 || failureStatus === 403)) {
             failureCount = 0;
             failureStatus = 0;
             nextPollAt = 0;
         }
-        const context = url.pathname === endpoint ? requestContext() : null;
+        const context = url.pathname === endpoint ? requestContext(headers) : null;
         if (context) {observedRequests.set(context.id, context);}
         if (changed || context) {schedulePoll();}
         return context;
@@ -235,8 +278,8 @@
         return `${minutes}m`;
     }
 
-    // Keep the native button, its menu handlers and ARIA attributes intact.
-    // Only its visual contents are replaced once there are gauges to show.
+    // Keep the native menu button. While gauges are shown, synchronize its
+    // description and tooltip, then restore the latest native values on release.
     const host = document.createElement('span');
     host.id = 'tm-work-usage-gauges';
     host.style.cssText = 'display:none;width:100%;pointer-events:none;';
@@ -326,12 +369,10 @@
             if (activeTrigger.hasAttribute(replacementAttribute) !== showGauges) {activeTrigger.toggleAttribute(replacementAttribute, showGauges);}
             if (showGauges) {
                 if (status.textContent) {descriptions.push(status.textContent);}
-                const title = descriptions.join('\n') + '\nClick to open usage';
-                const saved = originalTitles.get(activeTrigger);
-                if (activeTrigger.title !== title) {activeTrigger.title = title;}
-                if (saved) {saved.applied = title;}
+                applyAttribute(activeTrigger, 'title', descriptions.join('\n') + '\nClick to open usage');
+                applyAttribute(activeTrigger, 'aria-description', descriptions.join('. '));
             } else {
-                restoreTitle(activeTrigger);
+                restoreAttributes(activeTrigger);
             }
         }
     }
@@ -348,7 +389,7 @@
         const now = Date.now();
         let due = nextPollAt;
         for (const [id, context] of observedRequests) {
-            if (context.generation !== generation || id <= settledSerial || context.deadline <= now) {
+            if (!isCurrent(context) || context.deadline <= now) {
                 observedRequests.delete(id);
             } else {
                 // Give the app's own usage request time to supply a fresh reading.
@@ -363,17 +404,17 @@
         pollTimer = null;
         if (!canPoll() || activeRequest) {return;}
         if (Date.now() < nextPollAt || Array.from(observedRequests.values()).some(context =>
-            context.generation === generation && context.id > settledSerial && context.deadline > Date.now())) {
+            isCurrent(context) && context.deadline > Date.now())) {
             schedulePoll();
             return;
         }
-        const context = requestContext();
+        const headers = new Headers(sessionHeaders);
+        headers.set('accept', 'application/json');
+        const context = requestContext(headers);
         const controller = new AbortController();
         const request = { context, controller };
         activeRequest = request;
         const timeout = window.setTimeout(() => controller.abort(), requestTimeout);
-        const headers = new Headers(sessionHeaders);
-        headers.set('accept', 'application/json');
         try {
             const response = await originalFetch(endpoint, {
                 method: 'GET', credentials: 'same-origin', cache: 'no-store', headers, signal: controller.signal
@@ -418,28 +459,43 @@
         (document.head || document.documentElement).append(style);
     }
 
-    function restoreTitle(trigger) {
-        const saved = originalTitles.get(trigger);
-        if (!saved || saved.applied === null) {return;}
-        if (trigger.getAttribute('title') === saved.applied) {
-            if (saved.original === null) {trigger.removeAttribute('title');}
-            else {trigger.setAttribute('title', saved.original);}
+    function applyAttribute(trigger, name, value) {
+        const saved = originalAttributes.get(trigger)[name];
+        const current = trigger.getAttribute(name);
+        if (saved.applied === null || current !== saved.applied) {saved.original = current;}
+        if (current !== value) {trigger.setAttribute(name, value);}
+        saved.applied = value;
+    }
+
+    function restoreAttributes(trigger) {
+        const attributes = originalAttributes.get(trigger);
+        if (!attributes) {return;}
+        for (const name of managedAttributes) {
+            const saved = attributes[name];
+            if (saved.applied === null) {continue;}
+            if (trigger.getAttribute(name) === saved.applied) {
+                if (saved.original === null) {trigger.removeAttribute(name);}
+                else {trigger.setAttribute(name, saved.original);}
+            }
+            saved.applied = null;
         }
-        saved.applied = null;
     }
 
     function releaseTrigger() {
         if (!activeTrigger) {return;}
         activeTrigger.removeAttribute(replacementAttribute);
-        restoreTitle(activeTrigger);
-        originalTitles.delete(activeTrigger);
+        restoreAttributes(activeTrigger);
+        originalAttributes.delete(activeTrigger);
         activeTrigger = null;
     }
 
     function mount() {
         scheduleId = null;
         for (const trigger of triggers) {
-            if (!trigger.isConnected || !trigger.matches(usageTriggerSelector)) {triggers.delete(trigger);}
+            if (!trigger.isConnected || !trigger.matches(usageTriggerSelector)) {
+                triggers.delete(trigger);
+                triggerResizeObserver?.unobserve(trigger);
+            }
         }
         const trigger = triggers.has(activeTrigger) && isVisibleTrigger(activeTrigger)
             ? activeTrigger : Array.from(triggers).find(isVisibleTrigger);
@@ -450,7 +506,10 @@
             return;
         }
         activeTrigger = trigger;
-        if (!originalTitles.has(trigger)) {originalTitles.set(trigger, { original: trigger.getAttribute('title'), applied: null });}
+        if (!originalAttributes.has(trigger)) {
+            originalAttributes.set(trigger, Object.fromEntries(managedAttributes.map(name =>
+                [name, { original: trigger.getAttribute(name), applied: null }])));
+        }
         installSidebarStyles();
         const compact = Boolean(trigger.closest('[data-app-navigation-rail]'));
         if (host.hasAttribute('data-compact') !== compact) {host.toggleAttribute('data-compact', compact);}
@@ -463,11 +522,21 @@
         if (scheduleId === null) {scheduleId = window.setTimeout(mount, 100);}
     }
     function discoverTriggers(root) {
+        const sidebar = document.getElementById('app-shell-sidebar');
+        if (!sidebar) {return false;}
+        // Message streaming can add many nodes. Search only sidebar subtrees,
+        // including a newly inserted/renamed sidebar, never those message nodes.
+        if (root === document || root.contains(sidebar)) {root = sidebar;}
+        else if (!sidebar.contains(root)) {return false;}
         let changed = false;
         const found = root.matches?.(usageTriggerSelector) ? [root] : [];
-        found.push(...root.querySelectorAll(usageTriggerSelector));
+        if (root.firstElementChild) {found.push(...root.querySelectorAll(usageTriggerSelector));}
         for (const trigger of found) {
-            if (!triggers.has(trigger)) {triggers.add(trigger); changed = true;}
+            if (!triggers.has(trigger)) {
+                triggers.add(trigger);
+                triggerResizeObserver?.observe(trigger);
+                changed = true;
+            }
         }
         return changed;
     }
@@ -480,6 +549,13 @@
         let changed = false;
         for (const record of records) {
             if (record.type === 'attributes') {
+                if (managedAttributes.includes(record.attributeName)) {
+                    const saved = originalAttributes.get(record.target)?.[record.attributeName];
+                    // Ignore our own writes, but promptly reconcile native changes.
+                    if (record.target === activeTrigger && saved?.applied != null
+                        && record.target.getAttribute(record.attributeName) !== saved.applied) {changed = true;}
+                    continue;
+                }
                 if (containsTrigger(record.target)) {changed = true;}
                 if (['aria-label', 'aria-haspopup', 'id'].includes(record.attributeName)) {
                     if (discoverTriggers(record.target)) {changed = true;}
@@ -497,7 +573,7 @@
         if (changed) {scheduleMount();}
     }).observe(document, {
         childList: true, subtree: true, attributes: true,
-        attributeFilter: ['aria-hidden', 'hidden', 'inert', 'style', 'class', 'aria-label', 'aria-haspopup', 'id', 'data-app-navigation-rail']
+        attributeFilter: ['aria-hidden', 'hidden', 'inert', 'style', 'class', 'aria-label', 'aria-haspopup', 'id', 'data-app-navigation-rail', ...managedAttributes]
     });
     discoverTriggers(document);
     scheduleMount();
@@ -509,6 +585,7 @@
     }
     document.addEventListener('visibilitychange', refreshWhenVisible);
     window.addEventListener('focus', refreshWhenVisible);
+    window.addEventListener('resize', scheduleMount, { passive: true });
     window.addEventListener('online', refreshWhenVisible);
     window.addEventListener('offline', refreshWhenVisible);
 })();
@@ -528,6 +605,7 @@
         ];
         const links = ':is(' + roots.join(',') + ') a[href]:not([role="button"])';
         const inlineMention = '[data-appearance="inline-mention"]';
+        const outsideCitation = ':not([data-testid="chatgpt-citation"], [data-testid="chatgpt-citation"] *)';
         const plainLinks = links + ':not(:has(> ' + inlineMention + '))';
         const mentionLinks = links + ':has(> ' + inlineMention + ')';
         const surfaces = ':is(' + plainLinks + ', ' + links + ' > ' + inlineMention + ')';
@@ -552,13 +630,12 @@
             ${mentionLinks} {
                 background-color: transparent !important;
                 text-decoration: none !important;
+            }
+            ${mentionLinks}${outsideCitation} {
                 padding: 0;
             }
-            ${surfaces}:not([data-testid="chatgpt-citation"]) {
+            ${surfaces}${outsideCitation} {
                 padding: 1px 3px;
-            }
-            ${links}[data-testid="chatgpt-citation"] {
-                background-color: color-mix(in srgb, currentColor 14%, transparent) !important;
             }
             ${hoverSurfaces} {
                 background-color: color-mix(in srgb, currentColor 20%, transparent) !important;

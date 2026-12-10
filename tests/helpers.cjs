@@ -23,7 +23,7 @@ function setup(t, { html = sidebar() + workForm('chat-a'), hidden = false, onlin
     const { document } = window;
     const requests = [], timers = new Map();
     let now = 1800000000000, serial = 0;
-    const stats = { documentScans: 0, layoutReads: 0, gaugeMutations: 0 };
+    const stats = { documentScans: 0, subtreeScans: 0, layoutReads: 0, gaugeMutations: 0 };
     window.Date.now = () => now;
     window.Headers = Headers;
     window.AbortController = AbortController;
@@ -31,6 +31,18 @@ function setup(t, { html = sidebar() + workForm('chat-a'), hidden = false, onlin
     Object.defineProperty(window.navigator, 'onLine', { get: () => online });
     const queryAll = document.querySelectorAll.bind(document);
     document.querySelectorAll = selector => { stats.documentScans++; return queryAll(selector); };
+    const elementQueryAll = window.Element.prototype.querySelectorAll;
+    window.Element.prototype.querySelectorAll = function (selector) {
+        stats.subtreeScans++;
+        return elementQueryAll.call(this, selector);
+    };
+    const resizeObservers = new Set();
+    window.ResizeObserver = class {
+        constructor(callback) {this.callback = callback; this.targets = new Set(); resizeObservers.add(this);}
+        observe(node) {this.targets.add(node);}
+        unobserve(node) {this.targets.delete(node);}
+        disconnect() {this.targets.clear(); resizeObservers.delete(this);}
+    };
 
     // jsdom has no layout. Model CSS-hidden ancestors explicitly; real browser
     // layout, native editor transactions and pixel appearance need a smoke test.
@@ -105,6 +117,14 @@ function setup(t, { html = sidebar() + workForm('chat-a'), hidden = false, onlin
     window.eval(source);
     t.after(() => {timers.clear(); dom.window.close();});
     return { window, document, requests, stats, tick, flush, respond, gauge, status, watchGauges,
+        resizeTargetCount: () => [...resizeObservers].reduce((count, observer) => count + observer.targets.size, 0),
+        async elementResize(...targets) {
+            for (const observer of resizeObservers) {
+                const entries = targets.filter(target => observer.targets.has(target)).map(target => ({ target }));
+                if (entries.length) {observer.callback(entries, observer);}
+            }
+            await tick(100);
+        },
         now: () => now,
         async visibility(value) {hidden = value; document.dispatchEvent(new window.Event('visibilitychange')); await tick();},
         async connection(value) {online = value; window.dispatchEvent(new window.Event(value ? 'online' : 'offline')); await tick();},

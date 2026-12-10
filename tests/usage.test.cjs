@@ -2,6 +2,117 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setup, workForm, sidebar, windowData, plus, pro } = require('./helpers.cjs');
 
+test('fresh unscoped app usage adopts a new account and discards old scope and readings', async t => {
+    const h = setup(t);
+    const oldHeaders = { authorization: 'Bearer synthetic-old', 'chatgpt-account-id': 'account-a' };
+    h.pageFetch({ headers: oldHeaders }); await h.tick(100);
+    await h.respond(0, { ...plus(), account_id: 'account-a' });
+    h.pageFetch({ headers: oldHeaders });
+    h.pageFetch({ headers: { authorization: 'Bearer synthetic-new' } });
+    await h.respond(2, { ...pro(60), account_id: 'account-b' });
+    await h.respond(1, { ...plus(1), account_id: 'account-a' });
+    assert.equal(h.value('week'), '40%'); assert.equal(h.status(), '');
+    assert.equal(h.gauge('session').hidden, true);
+    await h.tick(60000);
+    assert.equal(h.requests.length, 4);
+    assert.equal(h.requests[3].init.headers.get('chatgpt-account-id'), null);
+    assert.equal(h.requests[3].init.headers.get('authorization'), 'Bearer synthetic-new');
+    await h.respond(3, { ...pro(65), account_id: 'account-b' });
+    assert.equal(h.value('week'), '35%');
+});
+
+test('unscoped automatic polling can follow a changed cookie account', async t => {
+    const h = setup(t); await h.tick(100);
+    await h.respond(0, { ...pro(), account_id: 'account-a' });
+    await h.tick(60000); await h.respond(1, { ...pro(50), account_id: 'account-b' });
+    assert.equal(h.value('week'), '50%'); assert.equal(h.status(), '');
+});
+
+test('explicit account mismatches and superseded unscoped responses remain rejected', async t => {
+    const h = setup(t); const headers = { 'chatgpt-account-id': 'account-a' };
+    h.pageFetch({ headers }); await h.tick(100);
+    await h.respond(0, { ...pro(), account_id: 'account-a' });
+    h.pageFetch({ headers }); await h.respond(1, { ...pro(60), account_id: 'account-b' });
+    assert.equal(h.value('week'), '80%'); assert.match(h.status(), /current account/);
+    h.pageFetch();
+    h.window.fetch('/backend-api/example', { headers });
+    await h.respond(2, { ...pro(60), account_id: 'account-b' });
+    assert.equal(h.value('week'), '80%'); assert.match(h.status(), /current account/);
+});
+
+test('account adoption preserves newer credentials observed while the response was pending', async t => {
+    const h = setup(t);
+    h.pageFetch({ headers: { authorization: 'Bearer synthetic-old', 'chatgpt-account-id': 'account-a' } });
+    await h.tick(100); await h.respond(0, { ...pro(), account_id: 'account-a' });
+    h.pageFetch({ headers: { authorization: 'Bearer synthetic-new' } });
+    h.window.fetch('/backend-api/example', { headers: { authorization: 'Bearer synthetic-newest' } });
+    await h.respond(1, { ...pro(40), account_id: 'account-b' });
+    assert.equal(h.value('week'), '60%');
+    await h.tick(60000);
+    assert.equal(h.requests[3].init.headers.get('authorization'), 'Bearer synthetic-newest');
+    assert.equal(h.requests[3].init.headers.get('chatgpt-account-id'), null);
+});
+
+test('malformed unscoped responses do not replace the current account or clear its reading', async t => {
+    const h = setup(t); await h.tick(100);
+    await h.respond(0, { ...pro(), account_id: 'account-a' });
+    h.pageFetch(); await h.respond(1, { account_id: 'account-b', rate_limit: null });
+    assert.equal(h.value('week'), '80%'); assert.match(h.status(), /format unavailable/);
+    h.pageFetch(); await h.respond(2, { ...pro(60), account_id: 'account-b' });
+    assert.equal(h.value('week'), '40%'); assert.equal(h.status(), '');
+});
+
+test('unrelated header changes do not preserve old authorization after a cookie account switch', async t => {
+    const h = setup(t);
+    h.pageFetch({ headers: { authorization: 'Bearer synthetic-old', 'chatgpt-account-id': 'account-a' } });
+    await h.tick(100); await h.respond(0, { ...pro(), account_id: 'account-a' });
+    h.pageFetch();
+    h.window.fetch('/backend-api/example', { headers: { originator: 'synthetic-new-originator' } });
+    await h.respond(1, { ...pro(40), account_id: 'account-b' });
+    await h.tick(60000);
+    assert.equal(h.requests[3].init.headers.get('authorization'), null);
+    assert.equal(h.requests[3].init.headers.get('chatgpt-account-id'), null);
+    assert.equal(h.requests[3].init.headers.get('originator'), 'synthetic-new-originator');
+});
+
+test('invalid absolute reset times fall back to valid relative reset times', async t => {
+    const h = setup(t); await h.tick(100);
+    for (const [index, resetAt] of [Number.MAX_VALUE, 9e12, -1].entries()) {
+        if (index) {h.pageFetch();}
+        const data = pro();
+        data.rate_limit.primary_window.reset_at = resetAt;
+        data.rate_limit.primary_window.reset_after_seconds = 3600;
+        await h.respond(index, data);
+        assert.equal(h.gauge('week').querySelector('.name').textContent, 'Weekly · 1h 0m');
+        assert.equal(h.value('week'), '80%');
+    }
+});
+
+test('unusable reset times omit the countdown and preserve automatic polling', async t => {
+    const h = setup(t); await h.tick(100); const data = pro();
+    data.rate_limit.primary_window.reset_at = Number.MAX_VALUE;
+    data.rate_limit.primary_window.reset_after_seconds = Number.MAX_VALUE;
+    await h.respond(0, data);
+    assert.equal(h.gauge('week').querySelector('.name').textContent, 'Weekly');
+    assert.equal(h.value('week'), '80%');
+    assert.doesNotMatch(h.document.getElementById('usage-expanded').title, /Infinity|NaN/);
+    await h.tick(60000); assert.equal(h.requests.length, 2);
+});
+
+test('streamed messages and unrelated identity changes cause no sidebar subtree searches', async t => {
+    const h = setup(t); await h.tick(100); await h.respond(0, pro()); await h.tick(100);
+    h.watchGauges(); const chat = h.document.getElementById('chat-a');
+    const before = { ...h.stats };
+    for (let i = 0; i < 100; i++) {
+        const paragraph = h.document.createElement('p');
+        const span = h.document.createElement('span'); span.textContent = 'Streamed text';
+        paragraph.append(span); chat.append(paragraph);
+        paragraph.id = 'message-' + i; paragraph.setAttribute('aria-label', 'Message');
+    }
+    await h.tick(100);
+    assert.deepEqual(h.stats, before);
+});
+
 test('Plus, Pro, swapped windows and explicit absence', async t => {
     const h = setup(t); await h.tick(100); await h.respond(0, plus(35));
     assert.equal(h.value('session'), '65%'); assert.equal(h.value('week'), '65%');
