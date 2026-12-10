@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Enter Fix - Regular and Work
 // @namespace    local.chatgpt.enter-fix
-// @version      1.1.18
+// @version      1.1.19
 // @description  Enter adds a newline; Ctrl+Enter sends. Includes Work usage gauges and clearer chat links.
 // @match        https://chatgpt.com/*
 // @run-at       document-start
@@ -102,7 +102,7 @@
     window.__tmWorkUsageGauges = true;
 
     const endpoint = '/backend-api/wham/usage';
-    const workSelector = 'form[data-thread-find-composer] [data-composer-markdown][contenteditable="true"][role="textbox"]';
+    const usageTriggerSelector = '#app-shell-sidebar button[aria-label="Usage"][aria-haspopup="menu"]';
     const originalFetch = window.fetch.bind(window);
     const copiedHeaders = [
         'authorization', 'chatgpt-account-id', 'originator',
@@ -123,8 +123,10 @@
     let failureStatus = 0;
     let notice = 'Connecting…';
     let scheduleId = null;
-    let activeEditor = null;
-    const editors = new Set();
+    let activeTrigger = null;
+    const triggers = new Set();
+    const originalTitles = new WeakMap();
+    const replacementAttribute = 'data-tm-work-usage';
     const pollInterval = 60000;
     const requestTimeout = 15000;
     const labels = { session: 'Session', week: 'Weekly' };
@@ -315,32 +317,39 @@
         return `${minutes}m`;
     }
 
-    const host = document.createElement('div');
+    // Keep the native button, its menu handlers and ARIA attributes intact.
+    // Only its visual contents are replaced once there are gauges to show.
+    const host = document.createElement('span');
     host.id = 'tm-work-usage-gauges';
-    host.style.cssText = 'display:block;width:100%;margin:0 0 6px;';
+    host.style.cssText = 'display:none;width:100%;pointer-events:none;';
     const shadow = host.attachShadow({ mode: 'open' });
     shadow.innerHTML = `
         <style>
-            :host{font:12px/1.3 system-ui,sans-serif;color:inherit;color-scheme:inherit}
-            .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-            .gauge{display:block;position:relative;isolation:isolate;overflow:hidden;min-width:132px;box-sizing:border-box;padding:1px 9px;border-radius:6px;
-                color:inherit;text-decoration:none;cursor:pointer;
+            :host{font:12px/1.3 system-ui,sans-serif;color:var(--color-text,CanvasText);color-scheme:inherit;text-align:start}
+            .row{display:flex;flex-direction:column;align-items:stretch;gap:3px;width:100%}
+            .gauge{display:block;position:relative;isolation:isolate;overflow:hidden;min-width:0;width:100%;box-sizing:border-box;padding:1px 6px;border-radius:6px;
+                color:inherit;text-decoration:none;
                 border:1px solid color-mix(in srgb,currentColor 16%,transparent);
                 background:Canvas}
             .gauge[hidden]{display:none}
-            .heading{position:relative;z-index:1;display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+            .heading{position:relative;z-index:1;display:flex;justify-content:space-between;gap:6px;align-items:baseline}
             .name{opacity:.7;font-size:11px;white-space:nowrap}.value{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+            .short-name{display:none}
             .track{position:absolute;inset:0;z-index:0;pointer-events:none}
             .fill{height:100%;opacity:.18;background:#10a37f;transition:width .25s ease}
-            .status{opacity:.65;max-width:170px;font-size:11px}.status[data-stale=true]{color:#be8b23;opacity:1}
-            .gauge:hover{background:color-mix(in srgb,Canvas 94%,CanvasText 6%)}
-            .gauge:focus-visible{outline:2px solid #10a37f;outline-offset:2px}
+            .status{opacity:.65;max-width:100%;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.status[data-stale=true]{color:#be8b23;opacity:1}
+            :host([data-compact]) .gauge{padding:1px 2px}
+            :host([data-compact]) .heading{gap:2px}
+            :host([data-compact]) .name{display:none}
+            :host([data-compact]) .short-name{display:inline;font-size:10px;opacity:.7}
+            :host([data-compact]) .value{font-size:11px}
+            :host([data-compact]) .status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
         </style>
-        <div class="row" aria-label="Work usage limits">
-            <a class="gauge" data-window="session" href="/settings/usage" target="_blank" rel="noopener noreferrer" aria-label="Open usage dashboard for session allowance"><div class="heading"><span class="name">Session</span><span class="value">—</span></div><div class="track" role="progressbar" aria-label="Session allowance remaining" aria-valuemin="0" aria-valuemax="100"><div class="fill" style="width:0"></div></div></a>
-            <a class="gauge" data-window="week" href="/settings/usage" target="_blank" rel="noopener noreferrer" aria-label="Open usage dashboard for weekly allowance"><div class="heading"><span class="name">Weekly</span><span class="value">—</span></div><div class="track" role="progressbar" aria-label="Weekly allowance remaining" aria-valuemin="0" aria-valuemax="100"><div class="fill" style="width:0"></div></div></a>
+        <span class="row" aria-label="Work usage limits">
+            <span class="gauge" data-window="session"><span class="heading"><span class="name">Session</span><span class="short-name" aria-hidden="true">S</span><span class="value">—</span></span><span class="track" role="progressbar" aria-label="Session allowance remaining" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="display:block;width:0"></span></span></span>
+            <span class="gauge" data-window="week"><span class="heading"><span class="name">Weekly</span><span class="short-name" aria-hidden="true">W</span><span class="value">—</span></span><span class="track" role="progressbar" aria-label="Weekly allowance remaining" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="display:block;width:0"></span></span></span>
             <span class="status" role="status">Connecting…</span>
-        </div>`;
+        </span>`;
     const status = shadow.querySelector('.status');
     const gaugeNodes = Object.fromEntries(Object.keys(labels).map(key => {
         const gauge = shadow.querySelector(`[data-window="${key}"]`);
@@ -357,6 +366,7 @@
     function render() {
         if (!host.isConnected || document.visibilityState === 'hidden') {return;}
         const now = Date.now();
+        const descriptions = [];
         for (const key of ['session', 'week']) {
             const nodes = gaugeNodes[key];
             const { gauge, previous } = nodes;
@@ -366,9 +376,9 @@
             const remaining = known ? windowData.remaining : 0;
             const label = labels[key];
             const countdown = known && windowData.resetAt ? duration(windowData.resetAt - now) : '';
-            const title = known && windowData.resetAt
-                ? `Open usage dashboard. Resets ${new Date(windowData.resetAt).toLocaleString()}`
-                : 'Open usage dashboard';
+            if (windowData) {
+                descriptions.push(`${label}: ${known ? `${Math.round(remaining)}% remaining` : 'unavailable'}${countdown ? ` · ${countdown}` : ''}`);
+            }
             const hidden = !windowData;
             if (hidden !== previous.hidden) {gauge.hidden = hidden;}
             setText(nodes.value, known ? `${Math.round(remaining)}%` : '—');
@@ -380,10 +390,9 @@
             if (known !== previous.known || remaining !== previous.remaining) {
                 if (known) {nodes.track.setAttribute('aria-valuenow', String(remaining));}
                 else {nodes.track.removeAttribute('aria-valuenow');}
-                gauge.setAttribute('aria-label', `${label} allowance: ${known ? `${Math.round(remaining)}% remaining.` : 'Unavailable.'} Open usage dashboard.`);
+                gauge.setAttribute('aria-label', `${label} allowance: ${known ? `${Math.round(remaining)}% remaining.` : 'Unavailable.'}`);
             }
-            if (title !== previous.title) {gauge.title = title;}
-            nodes.previous = { hidden, remaining, known, title };
+            nodes.previous = { hidden, remaining, known };
         }
         const stale = usage && Object.values(usage).some(w => w?.receivedAt && now - w.receivedAt > 180000);
         const expired = usage && Object.values(usage).some(w => w?.resetAt && w.resetAt <= now);
@@ -393,11 +402,25 @@
         if (status.hidden !== hidden) {status.hidden = hidden;}
         const staleValue = String(Boolean(stale || expired));
         if (status.dataset.stale !== staleValue) {status.dataset.stale = staleValue;}
+        const showGauges = descriptions.length > 0;
+        if (host.style.display !== (showGauges ? 'block' : 'none')) {host.style.display = showGauges ? 'block' : 'none';}
+        if (activeTrigger) {
+            if (activeTrigger.hasAttribute(replacementAttribute) !== showGauges) {activeTrigger.toggleAttribute(replacementAttribute, showGauges);}
+            if (showGauges) {
+                if (status.textContent) {descriptions.push(status.textContent);}
+                const title = descriptions.join('\n') + '\nClick to open usage';
+                const saved = originalTitles.get(activeTrigger);
+                if (activeTrigger.title !== title) {activeTrigger.title = title;}
+                if (saved) {saved.applied = title;}
+            } else {
+                restoreTitle(activeTrigger);
+            }
+        }
     }
 
     function canPoll() {
         return host.isConnected && document.visibilityState !== 'hidden' && navigator.onLine !== false
-            && activeEditor && isVisibleEditor(activeEditor);
+            && activeTrigger && isVisibleTrigger(activeTrigger);
     }
 
     function schedulePoll() {
@@ -447,31 +470,73 @@
         }
     }
 
-    function isVisibleEditor(node) {
+    function isVisibleTrigger(node) {
         if (!node.isConnected || node.closest('[aria-hidden="true"], [hidden], [inert]')) {return false;}
-        // Work keeps inactive chats mounted under display:none containers.
-        // Layout rectangles account for CSS hiding anywhere in the ancestor chain.
+        // Expanded and rail controls coexist, with the inactive sidebar hidden.
         if (!node.getClientRects().length) {return false;}
         const style = window.getComputedStyle(node);
         return style.visibility !== 'hidden' && style.visibility !== 'collapse';
     }
 
+    function installSidebarStyles() {
+        if (document.getElementById('tm-sidebar-usage-styles')) {return;}
+        const style = document.createElement('style');
+        style.id = 'tm-sidebar-usage-styles';
+        style.textContent = `
+            #app-shell-sidebar button[${replacementAttribute}] {
+                display:inline-flex !important;box-sizing:border-box !important;
+                width:148px !important;min-width:0 !important;max-width:100% !important;
+                height:auto !important;min-height:36px !important;max-height:none !important;aspect-ratio:auto !important;
+                padding:2px !important;flex:0 0 auto !important;
+                align-items:center !important;justify-content:center !important;
+            }
+            #app-shell-sidebar button[${replacementAttribute}] > :not(#tm-work-usage-gauges) {
+                display:none !important;
+            }
+            #app-shell-sidebar [data-app-navigation-rail] button[${replacementAttribute}] {
+                width:44px !important;padding:0 !important;
+            }
+        `;
+        (document.head || document.documentElement).append(style);
+    }
+
+    function restoreTitle(trigger) {
+        const saved = originalTitles.get(trigger);
+        if (!saved || saved.applied === null) {return;}
+        if (trigger.getAttribute('title') === saved.applied) {
+            if (saved.original === null) {trigger.removeAttribute('title');}
+            else {trigger.setAttribute('title', saved.original);}
+        }
+        saved.applied = null;
+    }
+
+    function releaseTrigger() {
+        if (!activeTrigger) {return;}
+        activeTrigger.removeAttribute(replacementAttribute);
+        restoreTitle(activeTrigger);
+        originalTitles.delete(activeTrigger);
+        activeTrigger = null;
+    }
+
     function mount() {
         scheduleId = null;
-        for (const editor of editors) {
-            if (!editor.isConnected || !editor.matches(workSelector)) {editors.delete(editor);}
+        for (const trigger of triggers) {
+            if (!trigger.isConnected || !trigger.matches(usageTriggerSelector)) {triggers.delete(trigger);}
         }
-        const editor = editors.has(activeEditor) && isVisibleEditor(activeEditor)
-            ? activeEditor : Array.from(editors).find(isVisibleEditor);
-        const form = editor?.closest('form');
-        if (!form) {
-            activeEditor = null;
+        const trigger = triggers.has(activeTrigger) && isVisibleTrigger(activeTrigger)
+            ? activeTrigger : Array.from(triggers).find(isVisibleTrigger);
+        if (trigger !== activeTrigger) {releaseTrigger();}
+        if (!trigger) {
             if (host.isConnected) {host.remove();}
             schedulePoll();
             return;
         }
-        activeEditor = editor;
-        if (host.parentNode !== form.parentNode || host.nextSibling !== form) {form.before(host);}
+        activeTrigger = trigger;
+        if (!originalTitles.has(trigger)) {originalTitles.set(trigger, { original: trigger.getAttribute('title'), applied: null });}
+        installSidebarStyles();
+        const compact = Boolean(trigger.closest('[data-app-navigation-rail]'));
+        if (host.hasAttribute('data-compact') !== compact) {host.toggleAttribute('data-compact', compact);}
+        if (host.parentNode !== trigger) {trigger.append(host);}
         render();
         schedulePoll();
     }
@@ -479,45 +544,44 @@
     function scheduleMount() {
         if (scheduleId === null) {scheduleId = window.setTimeout(mount, 100);}
     }
-    function discoverEditors(root) {
+    function discoverTriggers(root) {
         let changed = false;
-        const found = root.matches?.(workSelector) ? [root] : [];
-        found.push(...root.querySelectorAll(workSelector));
-        for (const editor of found) {
-            if (!editors.has(editor)) {editors.add(editor); changed = true;}
+        const found = root.matches?.(usageTriggerSelector) ? [root] : [];
+        found.push(...root.querySelectorAll(usageTriggerSelector));
+        for (const trigger of found) {
+            if (!triggers.has(trigger)) {triggers.add(trigger); changed = true;}
         }
         return changed;
     }
 
-    function containsEditor(node) {
-        return Array.from(editors).some(editor => node === editor || node.contains(editor));
+    function containsTrigger(node) {
+        return Array.from(triggers).some(trigger => node === trigger || node.contains(trigger));
     }
 
     new MutationObserver(records => {
         let changed = false;
         for (const record of records) {
             if (record.type === 'attributes') {
-                if (containsEditor(record.target)) {changed = true;}
-                if (['contenteditable', 'data-thread-find-composer', 'data-composer-markdown'].includes(record.attributeName)) {
-                    if (discoverEditors(record.target)) {changed = true;}
+                if (containsTrigger(record.target)) {changed = true;}
+                if (['aria-label', 'aria-haspopup', 'id'].includes(record.attributeName)) {
+                    if (discoverTriggers(record.target)) {changed = true;}
                 }
             } else {
                 for (const node of record.removedNodes) {
-                    if (node === host || (node.nodeType === 1 && (node.contains(host) || containsEditor(node)))) {changed = true;}
+                    if (node === host || (node.nodeType === 1 && (node.contains(host) || containsTrigger(node)))) {changed = true;}
                 }
                 for (const node of record.addedNodes) {
-                    if (node.nodeType === 1 && node !== host && discoverEditors(node)) {changed = true;}
+                    if (node.nodeType === 1 && node !== host && discoverTriggers(node)) {changed = true;}
                 }
-                const form = activeEditor?.closest('form');
-                if (form && record.target === form.parentNode && host.nextSibling !== form) {changed = true;}
+                if (activeTrigger && record.target === activeTrigger && host.parentNode !== activeTrigger) {changed = true;}
             }
         }
         if (changed) {scheduleMount();}
     }).observe(document, {
         childList: true, subtree: true, attributes: true,
-        attributeFilter: ['aria-hidden', 'hidden', 'inert', 'style', 'class', 'contenteditable', 'data-thread-find-composer', 'data-composer-markdown']
+        attributeFilter: ['aria-hidden', 'hidden', 'inert', 'style', 'class', 'aria-label', 'aria-haspopup', 'id', 'data-app-navigation-rail']
     });
-    discoverEditors(document);
+    discoverTriggers(document);
     scheduleMount();
     window.setInterval(render, 15000);
     function refreshWhenVisible() {
@@ -597,4 +661,5 @@
         installLinkStyles();
     }
 })();
+
 

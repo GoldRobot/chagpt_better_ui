@@ -2,7 +2,7 @@
 
 A standalone Tampermonkey userscript for ChatGPT, including Work mode.
 
-Current version: **1.1.18**.
+Current version: **1.1.19**.
 
 ## Features
 
@@ -10,15 +10,16 @@ Current version: **1.1.18**.
 - **Shift+Enter** keeps its normal newline behavior. Keyboard handling is restricted to known chat composers; Ctrl/Cmd+Enter selects the local visible Send control and ignores held-key repeats.
 - Links in assistant and user messages have a permanent underline and a soft background derived from their current text color, with stronger hover and keyboard-focus effects. For Work links with colored inline mentions, the highlight is applied to the inner text element so it uses the visible accent color instead of the anchor's neutral color.
 - Citation links receive the same treatment while preserving their chip layout. Styles apply automatically to newly rendered messages and chat switches. File references rendered as ordinary message links are included; specialized file widgets are not yet verified.
-- Compact session and weekly allowance gauges next to Work-style composers.
+- Compact session and weekly allowance gauges replace the native Usage circle at the bottom of the sidebar. Nothing is inserted above the chat composer.
 - Limits are identified by duration: five-hour Session and seven-day Weekly. Accounts reporting only a weekly limit show only Weekly; explicitly absent gauges are hidden. Unreadable or unsupported windows produce an unavailable status instead of silently disappearing.
-- Gauges follow the visible composer when switching chats, including when inactive chats remain mounted but hidden with CSS.
+- Expanded sidebars show full labels and countdowns; collapsed rails show compact `S`/`W` percentage gauges with details on hover. Both layouts stack the windows vertically to fit the sidebar.
 - Each gauge fills across its entire frame according to the percentage remaining.
 - Reset countdowns appear in the headings, such as `Session · 2h 20m`.
-- The whole gauge opens the usage dashboard when clicked.
-- One scheduler refreshes usage while a Work composer is visible and the browser is online. It reuses fresh app readings for up to a minute, refreshes at reset time, and fetches overdue data when returning to the tab.
+- The native Usage button and its menu handlers are preserved: clicking the replacement opens ChatGPT's existing usage popup, including its Manage usage action.
+- The original circle remains available while initial data is loading or unreadable. If no native sidebar Usage control is found, the script does not add gauges elsewhere.
+- One scheduler refreshes usage while the sidebar Usage control is visible and the browser is online. It reuses fresh app readings for up to a minute, refreshes at reset time, and fetches overdue data when returning to the tab.
 - Older responses cannot overwrite newer readings. Failed requests back off automatically and respect the server's `Retry-After` header.
-- Composer detection filters unrelated page changes; gauges update only when their displayed values change.
+- Sidebar control detection filters unrelated page changes; gauges update only when their displayed values change.
 - An opaque, theme-aware background keeps text behind the gauges from showing through.
 
 ## Installation
@@ -79,6 +80,11 @@ endpoint can change and may require script updates. Gauges depend on the page
 supplying a valid signed-in session. They describe Work/Codex allowance, rather
 than separate regular-chat model limits.
 
+The sidebar integration uses the English `Usage` menu button within
+`#app-shell-sidebar`, based on the supplied page markup. Localized labels or a
+different sidebar implementation may need selector updates. Native popup behavior
+is retained; the replacement's hover details use a standard browser title.
+
 ## Development
 
 The installed script has no external runtime dependencies or build step.
@@ -94,7 +100,8 @@ npm test
 The regression suite executes the complete userscript against synthetic pages,
 mock responses, and a deterministic clock. It covers response ordering, account
 changes, Plus/Pro limits, invalid data, background/offline behavior, retries,
-composer replacement/visibility, unnecessary DOM work, keyboard targeting, and
+sidebar replacement/visibility, expanded/collapsed layouts, native menu handling,
+chat switching, unnecessary DOM work, keyboard targeting, and
 link selector coverage. It makes no real ChatGPT API requests and contains no
 captured account data. jsdom does not provide browser layout: visibility is
 modeled in the harness, so native editor behavior and appearance need the manual
@@ -108,8 +115,9 @@ Tampermonkey copy may require confirming an overwrite.
 
 1. In regular chat and Work, verify Enter inserts a newline, Ctrl/Cmd+Enter sends,
    and Shift+Enter and IME composition retain their normal behavior.
-2. Switch between several chats and the file viewer; confirm the gauges follow
-   the visible Work composer. Test returning to a previously opened chat.
+2. Expand and collapse the sidebar; confirm the gauges replace the Usage circle
+   and clicking them opens the native usage popup. Switch between chats and the
+   file viewer; confirm no gauges appear above the composer.
 3. Check session/weekly or weekly-only readings against the usage dashboard.
 4. Hide the tab or go offline, then return/reconnect; confirm automatic recovery.
 5. Check ordinary links, user-message links, and citations in light/dark themes,
@@ -119,4 +127,5 @@ The keyboard behavior was originally inspired by
 [namulab/enter-newline-for-ai](https://github.com/namulab/enter-newline-for-ai),
 whose Firefox release declares the MIT License. The Work integration and gauges
 were adapted for this project. See [LICENSE](./LICENSE).
+
 

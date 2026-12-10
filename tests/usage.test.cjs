@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { setup, workForm, windowData, plus, pro } = require('./helpers.cjs');
+const { setup, workForm, sidebar, windowData, plus, pro } = require('./helpers.cjs');
 
 test('Plus, Pro, swapped windows and explicit absence', async t => {
     const h = setup(t); await h.tick(100); await h.respond(0, plus(35));
@@ -97,7 +97,7 @@ test('fresh sign-in headers allow recovery from an authentication failure', asyn
     assert.equal(h.status(), ''); assert.equal(h.value('week'), '80%');
 });
 
-test('no Work composer means no gauge polling, and other fetches retain their behavior', async t => {
+test('no native sidebar Usage control means no gauge polling; other fetches retain their behavior', async t => {
     const h = setup(t, { html: '<p>No composer on this page</p>' });
     await h.tick(120000); assert.equal(h.requests.length, 0);
     const init = { method: 'POST', body: 'example' };
@@ -155,37 +155,37 @@ test('switching accounts rejects old responses and clears previous usage', async
     assert.equal(h.value('week'), '60%');
 });
 
-test('CSS-hidden cached chats, new composers and removed hosts remount correctly', async t => {
-    const h = setup(t, { html: workForm('chat-a') + '<section style="display:none">' + workForm('chat-b') + '</section>' });
+test('chat replacement never moves gauges out of the sidebar', async t => {
+    const h = setup(t);
     await h.tick(100); await h.respond(0, pro());
     const host = () => h.document.getElementById('tm-work-usage-gauges');
-    assert.equal(host().parentElement.id, 'chat-a');
-    h.document.getElementById('chat-a').style.display = 'none';
-    h.document.getElementById('chat-b').parentElement.style.display = '';
-    await h.tick(100); assert.equal(host().parentElement.id, 'chat-b');
-    h.document.getElementById('chat-b').parentElement.remove(); await h.tick(100); assert.equal(host(), null);
+    assert.equal(host().parentElement.id, 'usage-expanded');
+    h.document.getElementById('chat-a').remove();
     h.document.body.insertAdjacentHTML('beforeend', workForm('chat-c')); await h.tick(100);
-    assert.equal(host().parentElement.id, 'chat-c'); assert.equal(h.requests.length, 1);
+    assert.equal(host().parentElement.id, 'usage-expanded'); assert.equal(h.requests.length, 1);
+    assert.equal(h.document.getElementById('chat-c').querySelector('#tm-work-usage-gauges'), null);
 });
 
-test('inert and contenteditable changes are detected', async t => {
+test('inert and native control identity changes are detected', async t => {
     const h = setup(t); await h.tick(100); await h.respond(0, pro());
-    const wrap = h.document.getElementById('chat-a');
+    const wrap = h.document.querySelector('[data-sidebar-navigation-root]');
     wrap.setAttribute('inert', ''); await h.tick(100); assert.equal(h.gauge('week'), undefined);
     wrap.removeAttribute('inert'); await h.tick(100); assert.equal(h.value('week'), '80%');
-    const editor = wrap.querySelector('[contenteditable]');
-    editor.setAttribute('contenteditable', 'false'); await h.tick(100); assert.equal(h.gauge('week'), undefined);
-    editor.setAttribute('contenteditable', 'true'); await h.tick(100); assert.equal(h.value('week'), '80%');
+    const button = h.document.getElementById('usage-expanded');
+    button.setAttribute('aria-label', 'Something else'); await h.tick(100); assert.equal(h.gauge('week'), undefined);
+    assert.equal(button.hasAttribute('data-tm-work-usage'), false);
+    button.setAttribute('aria-label', 'Usage'); await h.tick(100); assert.equal(h.value('week'), '80%');
 });
 
-test('unrelated mutations cause no composer scans or gauge writes; unchanged countdowns do not redraw', async t => {
-    const h = setup(t, { html: '<aside id="sidebar"></aside>' + workForm('chat-a') });
+test('unrelated mutations cause no document scans or gauge writes; unchanged countdowns do not redraw', async t => {
+    const h = setup(t, { html: '<aside id="unrelated"></aside>' + sidebar() + workForm('chat-a') });
     await h.tick(100); await h.respond(0, pro()); h.watchGauges();
     const before = { ...h.stats };
     for (let i = 0; i < 100; i++) {
-        h.document.getElementById('sidebar').className = 'state-' + i;
+        h.document.getElementById('unrelated').className = 'state-' + i;
         await h.tick(10);
     }
     assert.deepEqual(h.stats, before);
     await h.tick(14000); assert.equal(h.stats.gaugeMutations, 0);
 });
+

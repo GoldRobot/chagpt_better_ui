@@ -4,6 +4,9 @@ const { JSDOM } = require('jsdom');
 
 const source = readFileSync(join(__dirname, '..', 'chatgpt-better-ui.user.js'), 'utf8');
 const workForm = id => `<div id="${id}"><form data-thread-find-composer="true"><div contenteditable="true" role="textbox" data-composer-markdown=""><p>Draft</p></div><button type="submit" aria-label="Send">Send</button></form></div>`;
+// Synthetic structure matching the native expanded/sidebar-rail usage controls.
+const usageButton = id => `<button id="${id}" type="button" aria-label="Usage" aria-description="Weekly usage: 80% left" aria-haspopup="menu" aria-expanded="false"><span data-native-icon aria-hidden="true">Circle</span></button>`;
+const sidebar = (collapsed = false) => `<aside id="app-shell-sidebar"><nav data-app-navigation-rail style="${collapsed ? '' : 'display:none'}">${usageButton('usage-rail')}<button type="button">Profile</button></nav><div data-sidebar-navigation-root style="${collapsed ? 'display:none' : ''}"><div data-footer><button type="button">Profile</button><div>${usageButton('usage-expanded')}</div></div></div></aside>`;
 const windowData = (seconds, used = 20, reset = seconds) => ({
     limit_window_seconds: seconds, used_percent: used, reset_after_seconds: reset
 });
@@ -14,7 +17,7 @@ const pro = (used = 20) => ({ rate_limit: {
     primary_window: windowData(604800, used), secondary_window: null
 } });
 
-function setup(t, { html = workForm('chat-a'), hidden = false, online = true } = {}) {
+function setup(t, { html = sidebar() + workForm('chat-a'), hidden = false, online = true } = {}) {
     const dom = new JSDOM(html, { url: 'https://chatgpt.com/c/test', runScripts: 'outside-only', pretendToBeVisual: true });
     const { window } = dom;
     const { document } = window;
@@ -109,4 +112,5 @@ function setup(t, { html = workForm('chat-a'), hidden = false, online = true } =
         pageFetch: (init = {}) => window.fetch('/backend-api/wham/usage', init)
     };
 }
-module.exports = { setup, workForm, windowData, plus, pro };
+module.exports = { setup, workForm, usageButton, sidebar, windowData, plus, pro };
+
