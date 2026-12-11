@@ -2,7 +2,7 @@
 
 A standalone Tampermonkey userscript for ChatGPT, including Work mode.
 
-Current version: **1.1.21**.
+Current version: **1.1.22**.
 
 Keyboard behavior is controlled by ChatGPT's own Enter-key setting. The script
 no longer remaps Enter or sending shortcuts.
@@ -12,16 +12,16 @@ no longer remaps Enter or sending shortcuts.
 - Links in assistant and user messages have a permanent underline and a soft background derived from their current text color, with stronger hover and keyboard-focus effects. For Work links with colored inline mentions, the highlight is applied to the inner text element so it uses the visible accent color instead of the anchor's neutral color.
 - Citation links receive the same treatment while preserving their chip padding, including citations containing inline mentions. Styles apply automatically to newly rendered messages and chat switches. File references rendered as ordinary message links are included; specialized file widgets are not yet verified.
 - Compact session and weekly allowance gauges replace the native Usage circle at the bottom of the sidebar. Nothing is inserted above the chat composer.
-- Limits are identified by duration: five-hour Session and seven-day Weekly. Accounts reporting only a weekly limit show only Weekly; explicitly absent gauges are hidden. Unreadable or unsupported windows produce an unavailable status instead of silently disappearing.
+- The script recognizes the five-hour Session and seven-day Weekly limits by duration. Accounts reporting only a weekly limit show only Weekly.
 - Expanded sidebars show full labels and countdowns; collapsed rails show compact `S`/`W` percentage gauges with details on hover. Both layouts stack the windows vertically to fit the sidebar.
 - Each gauge fills across its entire frame according to the percentage remaining.
 - Reset countdowns appear in the headings, such as `Session · 2h 20m`.
-- The native Usage button and its menu handlers are preserved: clicking the replacement opens ChatGPT's existing usage popup, including its Manage usage action.
+- Clicking a gauge opens ChatGPT's existing Usage menu, including its Manage usage action.
 - Its accessible description and tooltip match the gauges. The latest native descriptions and titles are restored when the replacement is removed.
 - The original circle remains available while initial data is loading or unreadable. If no native sidebar Usage control is found, the script does not add gauges elsewhere.
-- One scheduler refreshes usage while the sidebar Usage control is visible and the browser is online. It reuses fresh app readings for up to a minute, refreshes at reset time, and fetches overdue data when returning to the tab.
-- Older responses cannot overwrite newer readings. Fresh responses from requests without an account header can establish an account change; explicit account mismatches remain rejected. Failed requests back off automatically and respect the server's `Retry-After` header.
-- Sidebar control detection skips unrelated message subtrees and responds to viewport and control-size changes; gauges update only when their displayed values change.
+- Usage refreshes while the sidebar control and tab are visible and the browser is online. The script reuses app readings for up to a minute and fetches overdue data when returning to the tab.
+- Canceled app requests do not count as failures. A failed retry cannot invalidate a pending successful reading. Server `Retry-After` deadlines apply to automatic polls even when intervening app requests finish.
+- Gauges follow the visible Usage button through sidebar resizing, hiding and opacity transitions. The script skips unrelated chat content when locating the sidebar.
 - An opaque, theme-aware background keeps text behind the gauges from showing through.
 
 ## Installation
@@ -75,15 +75,20 @@ authorization and account headers in memory to fetch usage. These headers, accou
 identifiers, and usage readings are not written to persistent storage or sent to
 another host. No account credentials are embedded in the repository.
 
-If a refresh fails, the script keeps the last known reading and displays a status.
-For a recognized window with unreadable data, it displays an em dash. Unknown
-window durations receive an explicit status; an existing gauge is kept visible
-as unavailable until a readable response or explicit absence is received.
-After a reset time passes, it waits for a fresh server response before displaying
-the new allowance. It does not assume that a reset means 100% remains.
-Invalid absolute reset timestamps fall back to a valid relative reset time. If
-neither is usable, the percentage remains visible without a countdown and normal
-polling continues.
+An explicit account switch clears the previous gauges. If an app request omits
+the account header, the script validates its usage data before accepting a
+different account. A slow request gets up to 15 seconds before an automatic
+refresh can proceed. The script keeps each request's authorization separate
+from the previous account ID. It skips observing one-use header iterators.
+
+The native circle stays visible until a readable allowance arrives. After that,
+a failed refresh keeps the last reading with a status. A partially readable
+response can show an em dash for the unavailable window.
+
+At reset time the affected percentage clears, even if a refresh is pending or
+the browser is offline. The script accepts absolute reset times up to one window
+ahead, with a minute of clock tolerance. It falls back to a valid relative time
+and omits the countdown if both timestamps are unusable.
 
 ## Limitations
 
@@ -100,14 +105,18 @@ is retained; the replacement's hover details use a standard browser title.
 ## Development
 
 The installed script has no external runtime dependencies or build step.
-Development checks use Node.js (24.15+ in the Node 24 line, or another version
-allowed by `package.json`) and jsdom. From the repository directory, run:
+Use Node.js 24.15 or later in the Node 24 line, or another version listed in
+`package.json`. Run these commands from the repository directory.
 
 ```sh
 npm ci
 npm run check
 npm test
 ```
+
+`npm run check` checks syntax, runs ESLint on the userscript and tests, and
+type-checks the JavaScript userscript with TypeScript. `npm run coverage` runs
+the tests with a coverage report for the userscript.
 
 The regression suite executes the complete userscript against synthetic pages,
 mock responses, and a deterministic clock. It covers response ordering, account
@@ -129,7 +138,7 @@ Tampermonkey copy may require confirming an overwrite.
 1. In regular chat and Work, verify Enter follows the selected ChatGPT setting.
    Check both newline and send settings, and confirm shortcuts and IME composition
    keep the site's native behavior.
-2. Expand, collapse, and resize the sidebar/window; confirm the gauges replace the Usage circle
+2. Expand, collapse, and resize the sidebar. Confirm the gauges replace the Usage circle
    and clicking them opens the native usage popup. Switch between chats and the
    file viewer; confirm no gauges appear above the composer.
 3. Check session/weekly or weekly-only readings against the usage dashboard.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Enter Fix - Regular and Work
 // @namespace    local.chatgpt.enter-fix
-// @version      1.1.21
+// @version      1.1.22
 // @description  Sidebar Work usage gauges and clearer chat links. Uses ChatGPT's native keyboard settings.
 // @match        https://chatgpt.com/*
 // @run-at       document-start
@@ -16,8 +16,9 @@
 // No credentials, usage records, or identifiers are written to persistent storage.
 (() => {
     'use strict';
-    if (location.hostname !== 'chatgpt.com' || window.__tmWorkUsageGauges) {return;}
-    window.__tmWorkUsageGauges = true;
+    const page = /** @type {Window & { __tmWorkUsageGauges?: boolean }} */ (window);
+    if (location.hostname !== 'chatgpt.com' || page.__tmWorkUsageGauges) {return;}
+    page.__tmWorkUsageGauges = true;
 
     const endpoint = '/backend-api/wham/usage';
     const usageTriggerSelector = '#app-shell-sidebar button[aria-label="Usage"][aria-haspopup="menu"]';
@@ -32,12 +33,16 @@
     let account = '';
     let generation = 0;
     let usage = null;
+    let hasReading = false;
     let requestSerial = 0;
-    let settledSerial = 0;
+    let lastReading = 0;
+    let lastFailure = 0;
     let activeRequest = null;
     const observedRequests = new Map();
     let nextPollAt = 0;
+    let retryNotBefore = 0;
     let pollTimer = null;
+    let renderTimer = null;
     let failureCount = 0;
     let failureStatus = 0;
     let notice = 'Connecting…';
@@ -56,11 +61,13 @@
         if (!value || typeof value.used_percent !== 'number' || !Number.isFinite(value.used_percent)
             || value.used_percent < 0 || value.used_percent > 100) {return null;}
         const absoluteReset = typeof value.reset_at === 'number' ? value.reset_at * 1000 : NaN;
-        const relativeReset = typeof value.reset_after_seconds === 'number'
-            ? receivedAt + Math.max(0, value.reset_after_seconds) * 1000 : NaN;
-        // Check the converted values too: finite seconds can overflow in milliseconds.
-        const resetAt = [absoluteReset, relativeReset].find(timestamp =>
-            Number.isFinite(timestamp) && timestamp >= 0 && timestamp <= 8640000000000000) ?? null;
+        const relativeReset = Number.isFinite(value.reset_after_seconds) && value.reset_after_seconds >= 0
+            ? receivedAt + value.reset_after_seconds * 1000 : NaN;
+        // A reset cannot be more than one window away. Allow one minute of
+        // clock skew for the server timestamp, then try the relative time.
+        const latest = receivedAt + value.limit_window_seconds * 1000;
+        const resetAt = absoluteReset > 0 && absoluteReset <= latest + 60000
+            ? absoluteReset : relativeReset <= latest ? relativeReset : null;
         return {
             remaining: Math.max(0, Math.min(100, 100 - value.used_percent)),
             resetAt,
@@ -68,7 +75,7 @@
         };
     }
 
-    function normalizeLimits(rateLimit, receivedAt) {
+    function normalizeLimits(rateLimit, receivedAt, previous) {
         const windows = { session: null, week: null };
         const issues = new Set();
         const seen = new Set();
@@ -92,12 +99,12 @@
         if (unclassified) {
             // An unknown record is not evidence that a previous allowance vanished.
             for (const key of Object.keys(windows)) {
-                if (!seen.has(key) && usage?.[key]) {
+                if (!seen.has(key) && previous?.[key]) {
                     windows[key] = { remaining: null, resetAt: null, receivedAt: 0 };
                 }
             }
         }
-        return { windows, issues: Array.from(issues) };
+        return { windows, issues: Array.from(issues), recognized: seen.size > 0 };
     }
 
     function rememberHeaders(headers, replace = false) {
@@ -118,34 +125,55 @@
     function requestContext(headers) {
         return {
             id: ++requestSerial, generation, scopeVersion,
-            account: headers.get('chatgpt-account-id') || '', headers: new Headers(headers),
+            account: headers.get('chatgpt-account-id') || '', headers,
             cachedHeaders: new Headers(sessionHeaders),
             deadline: Date.now() + requestTimeout
         };
     }
 
     function isCurrent(context) {
-        return context.generation === generation && context.id > settledSerial
+        return context.generation === generation && context.id > lastReading
             && (!context.account || !account || context.account === account);
     }
 
-    function retryDelay(response, base = pollInterval) {
-        const delay = Math.min(base * (2 ** Math.min(failureCount++, 5)), 900000);
-        const retryAfter = response?.headers?.get('retry-after');
-        if (!retryAfter) {return delay;}
-        const seconds = Number(retryAfter);
-        const serverDelay = Number.isFinite(seconds) ? Math.max(0, seconds * 1000)
-            : Math.max(0, Date.parse(retryAfter) - Date.now());
-        return Math.max(delay, Number.isFinite(serverDelay) ? serverDelay : 0);
+    function retryDelay(base = pollInterval) {
+        return Math.min(base * (2 ** Math.min(failureCount++, 5)), 900000);
+    }
+
+    function honorRetryAfter(response) {
+        const value = response.headers?.get('retry-after')?.trim();
+        if (!value) {return;}
+        const until = /^\d+$/.test(value) ? Date.now() + Number(value) * 1000 : Date.parse(value);
+        if (Number.isFinite(until)) {retryNotBefore = Math.max(retryNotBefore, until);}
     }
 
     function failed(context, message, response) {
-        if (!isCurrent(context)) {return;}
-        settledSerial = context.id;
+        // A newer failure must never disqualify an earlier successful reading.
+        if (!isCurrent(context) || context.id <= lastFailure) {return;}
+        lastFailure = context.id;
         failureStatus = response?.status || 0;
         notice = message;
-        nextPollAt = Date.now() + retryDelay(response);
+        nextPollAt = Date.now() + retryDelay();
+        if ((failureStatus === 401 || failureStatus === 403)
+            && sessionHeaders.get('authorization') !== context.cachedHeaders.get('authorization')) {
+            nextPollAt = 0;
+        }
         render();
+    }
+
+    // Keep an unscoped request's credentials together until its response
+    // establishes which account they belong to. Preserve later app updates.
+    function unscopedHeaders(context) {
+        const headers = new Headers(context.headers);
+        for (const name of copiedHeaders) {
+            const current = sessionHeaders.get(name);
+            if (current !== context.cachedHeaders.get(name)) {
+                if (current) {headers.set(name, current);}
+                else {headers.delete(name);}
+            }
+        }
+        headers.delete('chatgpt-account-id');
+        return headers;
     }
 
     function receive(data, context) {
@@ -160,51 +188,81 @@
             failed(context, 'Usage format unavailable');
             return;
         }
-        if (account && responseAccount && responseAccount !== account) {
-            // An unscoped request follows the signed-in/default account. Its fresh
-            // response may establish a new account without an account request header.
+        const receivedAt = Date.now();
+        const switching = Boolean(responseAccount && responseAccount !== account);
+        const { windows, issues, recognized } = normalizeLimits(data.rate_limit, receivedAt, switching ? null : usage);
+        const values = Object.values(windows).filter(Boolean);
+        const readable = values.some(w => w.remaining != null && (w.resetAt == null || w.resetAt > receivedAt));
+        if (issues.length && (switching || !recognized || (!hasReading && !readable))) {
+            failed(context, issues.join(' · '));
+            return;
+        }
+        if (switching && values.length && !readable) {
+            failed(context, 'Reset pending refresh');
+            return;
+        }
+        if (!context.account && context.scopeVersion === scopeVersion && !issues.length) {
+            const headers = unscopedHeaders(context);
+            const newSession = headers.has('authorization')
+                && headers.get('authorization') !== sessionHeaders.get('authorization');
+            rememberHeaders(headers, switching || newSession);
+        }
+        if (switching) {
             account = responseAccount;
-            usage = null;
+            hasReading = false;
             failureCount = 0;
-            const currentHeaders = new Headers(context.headers);
-            for (const name of copiedHeaders) {
-                const current = sessionHeaders.get(name);
-                // Preserve only individual headers changed while this response
-                // was pending; discard old credentials absent from its request.
-                if (current !== context.cachedHeaders.get(name)) {
-                    if (current) {currentHeaders.set(name, current);}
-                    else {currentHeaders.delete(name);}
-                }
-            }
-            currentHeaders.delete('chatgpt-account-id');
-            rememberHeaders(currentHeaders, true);
             if (activeRequest?.context.account && activeRequest.context.account !== account) {
                 activeRequest.controller.abort();
             }
         }
-        const receivedAt = Date.now();
-        const { windows, issues } = normalizeLimits(data.rate_limit, receivedAt);
-        if (!account && responseAccount) {account = responseAccount;}
-        settledSerial = context.id;
+        lastReading = context.id;
+        hasReading = readable || (hasReading && values.length > 0);
         usage = windows;
         failureStatus = 0;
-        const resetTimes = Object.values(windows).map(value => value?.resetAt).filter(value => value !== null && value !== undefined);
+        const resetTimes = values.map(value => value.resetAt).filter(value => value != null);
         const expired = resetTimes.some(value => value <= receivedAt);
         if (issues.length || expired) {
             notice = issues.length ? issues.join(' · ') : 'Reset pending refresh';
-            nextPollAt = receivedAt + retryDelay(null, expired && !issues.length ? 30000 : pollInterval);
+            nextPollAt = receivedAt + retryDelay(expired && !issues.length ? 30000 : pollInterval);
         } else {
             failureCount = 0;
-            notice = Object.values(windows).some(Boolean) ? '' : 'No usage limits reported';
-            nextPollAt = Math.min(receivedAt + pollInterval, ...resetTimes);
+            notice = values.length ? '' : 'No usage limits reported';
+            nextPollAt = receivedAt + pollInterval;
         }
+        nextPollAt = Math.min(nextPollAt, ...resetTimes.filter(time => time > receivedAt));
         render();
+    }
+
+    // Only inspect reusable header collections. In particular, do not advance a
+    // generator or call an app-supplied accessor a second time.
+    function reusableHeaders(input, init) {
+        const request = typeof Request !== 'undefined' && input instanceof Request ? input : null;
+        const field = init && Object.getOwnPropertyDescriptor(init, 'headers');
+        if (init && 'headers' in init && (!field || !('value' in field))) {return null;}
+        const source = field?.value ?? request?.headers;
+        if (source && !(source instanceof Headers)) {
+            if (Array.isArray(source)) {
+                if (Object.hasOwn(source, Symbol.iterator) || !source.every(pair =>
+                    Array.isArray(pair) && !Object.hasOwn(pair, Symbol.iterator)
+                    && pair.length === 2 && pair.every(v => typeof v === 'string'))) {return null;}
+            } else if (typeof source !== 'object' || Symbol.iterator in source
+                || Object.values(Object.getOwnPropertyDescriptors(source)).some(fieldInfo =>
+                    fieldInfo.enumerable && typeof fieldInfo.value !== 'string')) {return null;}
+        }
+        const all = new Headers(source);
+        const headers = new Headers();
+        for (const name of copiedHeaders) {
+            if (all.has(name)) {headers.set(name, all.get(name));}
+        }
+        return headers;
     }
 
     function observeRequest(input, init) {
         const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, location.href);
         if (url.origin !== location.origin || !url.pathname.startsWith('/backend-api/')) {return null;}
-        const headers = new Headers(init?.headers ?? (typeof input === 'object' ? input.headers : undefined));
+        const headers = reusableHeaders(input, init);
+        if (!headers) {return null;}
+        const isUsage = url.pathname === endpoint;
         const incomingAccount = headers.get('chatgpt-account-id');
         if (incomingAccount) {scopeVersion++;}
         let changed = false;
@@ -212,7 +270,7 @@
             generation++;
             account = incomingAccount;
             usage = null;
-            settledSerial = 0;
+            hasReading = false;
             failureCount = 0;
             failureStatus = 0;
             nextPollAt = 0;
@@ -222,52 +280,71 @@
             notice = 'Connecting…';
             changed = true;
             render();
+        } else if (incomingAccount || !isUsage) {
+            // A new unscoped authorization must not inherit another account's ID.
+            const replace = !incomingAccount && headers.has('authorization')
+                && headers.get('authorization') !== sessionHeaders.get('authorization');
+            changed = rememberHeaders(headers, replace);
         }
-        changed = rememberHeaders(headers) || changed;
         if (changed && (failureStatus === 401 || failureStatus === 403)) {
             failureCount = 0;
             failureStatus = 0;
             nextPollAt = 0;
         }
-        const context = url.pathname === endpoint ? requestContext(headers) : null;
+        const context = isUsage ? requestContext(headers) : null;
         if (context) {observedRequests.set(context.id, context);}
         if (changed || context) {schedulePoll();}
         return context;
     }
 
     async function consume(response, context) {
+        if (!response.ok) {honorRetryAfter(response);}
         if (!isCurrent(context)) {return;}
         if (!response.ok) {
             failed(context, response.status === 401 || response.status === 403
                 ? 'Waiting for app sign-in' : `Usage unavailable (${response.status})`, response);
             return;
         }
+        let data;
         try {
-            const data = await response.json();
-            if (!data || typeof data !== 'object') {throw new Error('Invalid usage');}
-            receive(data, context);
-        } catch {
+            data = await response.json();
+        } catch (error) {
+            if (error?.name === 'AbortError' || context.signal?.aborted) {throw error;}
             failed(context, 'Usage format unavailable');
+            return;
         }
+        if (!data || typeof data !== 'object') {
+            failed(context, 'Usage format unavailable');
+            return;
+        }
+        if (!context.signal?.aborted) {receive(data, context);}
     }
 
-    // Observe the app's own requests without changing their arguments or responses.
+    // Give native fetch the original input first, even for one-shot iterators.
     window.fetch = function (input, init) {
-        let context = null;
-        try { context = observeRequest(input, init); } catch { /* Preserve the original fetch behavior. */ }
         const responsePromise = originalFetch(input, init);
-        if (context) {
-            responsePromise.then(response => {
-                return consume(response.clone(), context);
-            }).catch(() => {
-                failed(context, usage ? 'Refresh failed · last known usage' : 'Usage unavailable · retrying');
-            }).finally(() => {
-                observedRequests.delete(context.id);
-                schedulePoll();
-            });
-        }
+        try {
+            const signalField = init && Object.getOwnPropertyDescriptor(init, 'signal');
+            if (init && 'signal' in init && (!signalField || !('value' in signalField))) {return responsePromise;}
+            const signal = signalField ? signalField.value
+                : typeof Request !== 'undefined' && input instanceof Request ? input.signal : null;
+            if (signal?.aborted) {return responsePromise;}
+            const context = observeRequest(input, init);
+            if (context) {
+                responsePromise.then(response => {
+                    if (signal?.aborted) {return;}
+                    return consume(response.clone(), { ...context, signal });
+                }).catch(error => {
+                    if (error?.name === 'AbortError' || signal?.aborted) {return;}
+                    failed(context, usage ? 'Refresh failed · last known usage' : 'Usage unavailable · retrying');
+                }).finally(() => {
+                    observedRequests.delete(context.id);
+                    schedulePoll();
+                });
+            }
+        } catch { /* Optional observation cannot interrupt the app's fetch. */ }
         return responsePromise;
-    };
+    }
 
     function duration(milliseconds) {
         const minutes = Math.max(0, Math.ceil(milliseconds / 60000));
@@ -299,8 +376,8 @@
             .track{position:absolute;inset:0;z-index:0;pointer-events:none}
             .fill{height:100%;opacity:.18;background:#10a37f;transition:width .25s ease}
             .status{opacity:.65;max-width:100%;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.status[data-stale=true]{color:#be8b23;opacity:1}
-            :host([data-compact]) .gauge{padding:1px 2px}
-            :host([data-compact]) .heading{gap:2px}
+            :host([data-compact]) .gauge{padding:1px}
+            :host([data-compact]) .heading{gap:1px}
             :host([data-compact]) .name{display:none}
             :host([data-compact]) .short-name{display:inline;font-size:10px;opacity:.7}
             :host([data-compact]) .value{font-size:11px}
@@ -311,12 +388,19 @@
             <span class="gauge" data-window="week"><span class="heading"><span class="name">Weekly</span><span class="short-name" aria-hidden="true">W</span><span class="value">—</span></span><span class="track" role="progressbar" aria-label="Weekly allowance remaining" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="display:block;width:0"></span></span></span>
             <span class="status" role="status">Connecting…</span>
         </span>`;
-    const status = shadow.querySelector('.status');
+    /** @param {ParentNode} root @param {string} selector */
+    function gaugeElement(root, selector) {
+        const element = root.querySelector(selector);
+        if (!(element instanceof HTMLElement)) {throw new Error('Missing gauge element ' + selector);}
+        return element;
+    }
+
+    const status = gaugeElement(shadow, '.status');
     const gaugeNodes = Object.fromEntries(Object.keys(labels).map(key => {
-        const gauge = shadow.querySelector(`[data-window="${key}"]`);
+        const gauge = gaugeElement(shadow, `[data-window="${key}"]`);
         return [key, {
-            gauge, value: gauge.querySelector('.value'), fill: gauge.querySelector('.fill'),
-            track: gauge.querySelector('.track'), name: gauge.querySelector('.name'), previous: {}
+            gauge, value: gaugeElement(gauge, '.value'), fill: gaugeElement(gauge, '.fill'),
+            track: gaugeElement(gauge, '.track'), name: gaugeElement(gauge, '.name'), previous: {}
         }];
     }));
 
@@ -325,14 +409,18 @@
     }
 
     function render() {
+        window.clearTimeout(renderTimer);
+        renderTimer = null;
         if (!host.isConnected || document.visibilityState === 'hidden') {return;}
         const now = Date.now();
+        let nextRender = now + 15000;
         const descriptions = [];
         for (const key of ['session', 'week']) {
             const nodes = gaugeNodes[key];
             const { gauge, previous } = nodes;
             const windowData = usage?.[key];
             const expired = windowData?.resetAt != null && windowData.resetAt <= now;
+            if (windowData?.resetAt > now) {nextRender = Math.min(nextRender, windowData.resetAt);}
             const known = typeof windowData?.remaining === 'number' && !expired;
             const remaining = known ? windowData.remaining : 0;
             const label = labels[key];
@@ -363,18 +451,22 @@
         if (status.hidden !== hidden) {status.hidden = hidden;}
         const staleValue = String(Boolean(stale || expired));
         if (status.dataset.stale !== staleValue) {status.dataset.stale = staleValue;}
-        const showGauges = descriptions.length > 0;
+        const showGauges = hasReading && descriptions.length > 0;
         if (host.style.display !== (showGauges ? 'block' : 'none')) {host.style.display = showGauges ? 'block' : 'none';}
         if (activeTrigger) {
             if (activeTrigger.hasAttribute(replacementAttribute) !== showGauges) {activeTrigger.toggleAttribute(replacementAttribute, showGauges);}
             if (showGauges) {
-                if (status.textContent) {descriptions.push(status.textContent);}
+                if (status.textContent && !descriptions.some(line => line.replace(': ', ' ') === status.textContent)) {
+                    descriptions.push(status.textContent);
+                }
                 applyAttribute(activeTrigger, 'title', descriptions.join('\n') + '\nClick to open usage');
                 applyAttribute(activeTrigger, 'aria-description', descriptions.join('. '));
             } else {
                 restoreAttributes(activeTrigger);
             }
         }
+        // Clear expired readings even while offline, throttled or awaiting a reply.
+        if (showGauges) {renderTimer = window.setTimeout(render, Math.max(0, nextRender - Date.now()));}
     }
 
     function canPoll() {
@@ -382,33 +474,47 @@
             && activeTrigger && isVisibleTrigger(activeTrigger);
     }
 
+    function pollPlan() {
+        let earliestDeadline = Infinity;
+        let latest = null;
+        for (const [id, context] of observedRequests) {
+            if (!isCurrent(context)) {
+                observedRequests.delete(id);
+            } else {
+                earliestDeadline = Math.min(earliestDeadline, context.deadline);
+                latest = context;
+            }
+        }
+        // Overlapping page requests share one bounded wait. A native success
+        // can update the display, but cannot shorten the server's deadline.
+        const due = Math.max(nextPollAt, retryNotBefore, latest ? earliestDeadline : 0);
+        return { due, latest };
+    }
+
     function schedulePoll() {
         window.clearTimeout(pollTimer);
         pollTimer = null;
         if (!canPoll() || activeRequest) {return;}
-        const now = Date.now();
-        let due = nextPollAt;
-        for (const [id, context] of observedRequests) {
-            if (!isCurrent(context) || context.deadline <= now) {
-                observedRequests.delete(id);
-            } else {
-                // Give the app's own usage request time to supply a fresh reading.
-                due = Math.max(due, context.deadline);
-            }
-        }
+        const { due } = pollPlan();
         // Long server Retry-After dates must not overflow a browser's timer.
-        pollTimer = window.setTimeout(poll, Math.min(2147483647, Math.max(0, due - now)));
+        pollTimer = window.setTimeout(poll, Math.min(2147483647, Math.max(0, due - Date.now())));
     }
 
     async function poll() {
         pollTimer = null;
         if (!canPoll() || activeRequest) {return;}
-        if (Date.now() < nextPollAt || Array.from(observedRequests.values()).some(context =>
-            isCurrent(context) && context.deadline > Date.now())) {
+        const { due, latest } = pollPlan();
+        if (Date.now() < due) {
             schedulePoll();
             return;
         }
-        const headers = new Headers(sessionHeaders);
+        // Follow a slow native request with its own coherent headers. A fallback
+        // failure leaves the native response eligible to supply a reading.
+        const headers = latest && !latest.account && latest.scopeVersion === scopeVersion
+            ? unscopedHeaders(latest) : new Headers(sessionHeaders);
+        for (const [id, pending] of observedRequests) {
+            if (pending.deadline <= Date.now()) {observedRequests.delete(id);}
+        }
         headers.set('accept', 'application/json');
         const context = requestContext(headers);
         const controller = new AbortController();
@@ -431,10 +537,17 @@
 
     function isVisibleTrigger(node) {
         if (!node.isConnected || node.closest('[aria-hidden="true"], [hidden], [inert]')) {return false;}
-        // Expanded and rail controls coexist, with the inactive sidebar hidden.
         if (!node.getClientRects().length) {return false;}
+        if (typeof node.checkVisibility === 'function') {
+            return node.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true });
+        }
         const style = window.getComputedStyle(node);
-        return style.visibility !== 'hidden' && style.visibility !== 'collapse';
+        if (style.visibility === 'hidden' || style.visibility === 'collapse') {return false;}
+        for (let parent = node; parent; parent = parent.parentElement) {
+            const computed = window.getComputedStyle(parent);
+            if (computed.opacity === '0' || computed.contentVisibility === 'hidden') {return false;}
+        }
+        return true;
     }
 
     function installSidebarStyles() {
@@ -443,7 +556,7 @@
         style.id = 'tm-sidebar-usage-styles';
         style.textContent = `
             #app-shell-sidebar button[${replacementAttribute}] {
-                display:inline-flex !important;box-sizing:border-box !important;
+                box-sizing:border-box !important;
                 width:148px !important;min-width:0 !important;max-width:100% !important;
                 height:auto !important;min-height:36px !important;max-height:none !important;aspect-ratio:auto !important;
                 padding:2px !important;flex:0 0 auto !important;
@@ -502,6 +615,7 @@
         if (trigger !== activeTrigger) {releaseTrigger();}
         if (!trigger) {
             if (host.isConnected) {host.remove();}
+            window.clearTimeout(renderTimer);
             schedulePoll();
             return;
         }
@@ -548,7 +662,7 @@
     new MutationObserver(records => {
         let changed = false;
         for (const record of records) {
-            if (record.type === 'attributes') {
+            if (record.type === 'attributes' && record.target instanceof Element) {
                 if (managedAttributes.includes(record.attributeName)) {
                     const saved = originalAttributes.get(record.target)?.[record.attributeName];
                     // Ignore our own writes, but promptly reconcile native changes.
@@ -577,7 +691,6 @@
     });
     discoverTriggers(document);
     scheduleMount();
-    window.setInterval(render, 15000);
     function refreshWhenVisible() {
         scheduleMount();
         render();
@@ -586,6 +699,9 @@
     document.addEventListener('visibilitychange', refreshWhenVisible);
     window.addEventListener('focus', refreshWhenVisible);
     window.addEventListener('resize', scheduleMount, { passive: true });
+    document.addEventListener('transitionend', event => {
+        if (['opacity', 'visibility'].includes(event.propertyName) && containsTrigger(event.target)) {scheduleMount();}
+    }, true);
     window.addEventListener('online', refreshWhenVisible);
     window.addEventListener('offline', refreshWhenVisible);
 })();

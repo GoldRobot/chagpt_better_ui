@@ -1,8 +1,10 @@
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { Script } = require('node:vm');
 const { JSDOM } = require('jsdom');
 
-const source = readFileSync(join(__dirname, '..', 'chatgpt-better-ui.user.js'), 'utf8');
+const filename = join(__dirname, '..', 'chatgpt-better-ui.user.js');
+const script = new Script(readFileSync(filename, 'utf8'), { filename });
 const workForm = id => `<div id="${id}"><form data-thread-find-composer="true"><div contenteditable="true" role="textbox" data-composer-markdown=""><p>Draft</p></div><button type="submit" aria-label="Send">Send</button></form></div>`;
 // Synthetic structure matching the native expanded/sidebar-rail usage controls.
 const usageButton = id => `<button id="${id}" type="button" aria-label="Usage" aria-description="Weekly usage: 80% left" aria-haspopup="menu" aria-expanded="false"><span data-native-icon aria-hidden="true">Circle</span></button>`;
@@ -114,7 +116,7 @@ function setup(t, { html = sidebar() + workForm('chat-a'), hidden = false, onlin
         new window.MutationObserver(records => {stats.gaugeMutations += records.length;})
             .observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
     }
-    window.eval(source);
+    script.runInContext(dom.getInternalVMContext());
     t.after(() => {timers.clear(); dom.window.close();});
     return { window, document, requests, stats, tick, flush, respond, gauge, status, watchGauges,
         resizeTargetCount: () => [...resizeObservers].reduce((count, observer) => count + observer.targets.size, 0),

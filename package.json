@@ -1,13 +1,20 @@
 {
   "name": "chatgpt-better-ui",
-  "version": "1.1.21",
+  "version": "1.1.22",
   "private": true,
   "scripts": {
     "test": "node --test tests/*.test.cjs",
-    "check": "node --check chatgpt-better-ui.user.js"
+    "check": "node --check chatgpt-better-ui.user.js && npm run lint && npm run typecheck",
+    "lint": "eslint --max-warnings=0 chatgpt-better-ui.user.js tests eslint.config.cjs",
+    "typecheck": "tsc --noEmit --allowJs --checkJs --target es2022 --lib es2022,dom,dom.iterable chatgpt-better-ui.user.js",
+    "coverage": "node --experimental-test-coverage --test-coverage-include=chatgpt-better-ui.user.js --test tests/*.test.cjs"
   },
   "devDependencies": {
-    "jsdom": "30.1.3"
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.0",
+    "jsdom": "30.1.3",
+    "typescript": "5.9.3"
   },
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"

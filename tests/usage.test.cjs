@@ -88,6 +88,47 @@ test('invalid absolute reset times fall back to valid relative reset times', asy
     }
 });
 
+test('out-of-window timestamps cannot generate implausible countdowns', async t => {
+    const h = setup(t); await h.tick(100);
+    const week = h.gauge('week').querySelector('.name');
+    const data = pro(25);
+    data.rate_limit.primary_window.reset_at = h.now() + 3600000;
+    data.rate_limit.primary_window.reset_after_seconds = 3600;
+    await h.respond(0, data);
+    assert.equal(week.textContent, 'Weekly · 1h 0m');
+    for (const seconds of [-1, 604801, Number.MAX_VALUE]) {
+        h.pageFetch();
+        data.rate_limit.primary_window.reset_after_seconds = seconds;
+        await h.respond(h.requests.length - 1, data);
+        assert.equal(week.textContent, 'Weekly');
+        assert.equal(h.value('week'), '75%');
+    }
+    data.rate_limit.primary_window.reset_at = h.now() / 1000 + 300;
+    h.pageFetch(); await h.respond(h.requests.length - 1, data);
+    assert.equal(week.textContent, 'Weekly · 5m');
+});
+
+for (const mode of ['fetching', 'offline', 'server backoff']) {
+    test(`reset clears the percentage at its deadline while ${mode}`, async t => {
+        const h = setup(t); await h.tick(100);
+        const data = plus(85);
+        data.rate_limit.primary_window.reset_after_seconds = 1;
+        await h.respond(0, data);
+        if (mode === 'offline') {await h.connection(false);}
+        if (mode === 'server backoff') {
+            h.pageFetch(); await h.respond(1, {}, 429, { 'retry-after': '90' });
+        }
+        await h.tick(999);
+        assert.equal(h.value('session'), '15%');
+        await h.tick(1);
+        assert.equal(h.value('session'), '—');
+        assert.equal(h.value('week'), '15%');
+        assert.equal(h.gauge('session').querySelector('.track').hasAttribute('aria-valuenow'), false);
+        assert.match(h.document.getElementById('usage-expanded').title, /Session: unavailable/);
+        assert.equal(h.requests.filter(request => request.init.cache === 'no-store').length, mode === 'fetching' ? 2 : 1);
+    });
+}
+
 test('unusable reset times omit the countdown and preserve automatic polling', async t => {
     const h = setup(t); await h.tick(100); const data = pro();
     data.rate_limit.primary_window.reset_at = Number.MAX_VALUE;

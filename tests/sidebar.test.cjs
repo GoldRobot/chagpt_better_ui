@@ -118,6 +118,41 @@ test('starts collapsed and shows only Weekly for Pro', async t => {
     assert.equal(h.value('week'), '100%'); assert.equal(h.gauge('session').hidden, true);
 });
 
+test('no initial replacement for invalid, expired or unknown readings', async t => {
+    const h = setup(t); await h.tick(100);
+    for (const [i, primary] of [
+        { limit_window_seconds: 604800, used_percent: null },
+        { limit_window_seconds: 604800, used_percent: 5, reset_after_seconds: 0 },
+        { limit_window_seconds: 86400, used_percent: 5 }
+    ].entries()) {
+        if (i) {h.pageFetch();}
+        await h.respond(i, { rate_limit: { primary_window: primary, secondary_window: null } });
+        assert.equal(trigger(h).hasAttribute('data-tm-work-usage'), false);
+        assert.equal(trigger(h).getAttribute('aria-description'), 'Weekly usage: 80% left');
+        assert.equal(host(h).style.display, 'none');
+    }
+    h.pageFetch(); await h.respond(3, pro(0));
+    assert.equal(h.value('week'), '100%');
+    assert.equal(trigger(h).hasAttribute('data-tm-work-usage'), true);
+});
+
+test('transparent controls and ancestors give way to the visible sidebar', async t => {
+    const h = setup(t); await h.tick(100); await h.respond(0, plus());
+    const full = trigger(h), rail = trigger(h, true);
+    const expanded = h.document.querySelector('[data-sidebar-navigation-root]');
+    const collapsed = h.document.querySelector('[data-app-navigation-rail]');
+    expanded.style.opacity = '0'; collapsed.style.display = '';
+    await h.tick(100);
+    assert.equal(host(h).parentElement, rail);
+    expanded.style.opacity = '1'; rail.style.opacity = '0';
+    await h.tick(100);
+    assert.equal(host(h).parentElement, full);
+    full.style.display = 'none'; rail.style.opacity = '1';
+    await h.tick(100);
+    assert.equal(host(h).parentElement, rail);
+    assert.equal(h.requests.length, 1);
+});
+
 test('native icon stays available until data is readable, including initial failures', async t => {
     const h = setup(t); await h.tick(100);
     assert.equal(trigger(h).hasAttribute('data-tm-work-usage'), false);
